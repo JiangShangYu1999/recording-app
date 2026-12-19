@@ -55,7 +55,7 @@ private class M4aRecorder(context: Context, interrupt: (String) -> Unit) : Audio
 }
 
 class MicService : Service() {
-    private val store get() = application as RecorderApp
+    private val store get() = application as RecordingServiceBridge
     private var state: Session
         get() = store.session.value
         set(value) { store.session.value = value }

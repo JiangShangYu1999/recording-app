@@ -1,7 +1,6 @@
 package com.example.recordingmvp
 
 import android.app.Application
-import android.media.MediaMetadataRetriever
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.*
@@ -10,10 +9,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 @Entity
 data class RecordingEntity(
@@ -111,162 +109,28 @@ fun date(time: Long, pattern: String) = SimpleDateFormat(pattern, Locale.getDefa
 // During continuous capture count only immediately writable space, without evicting caches.
 fun File.lowSpace() = android.os.StatFs(absolutePath).availableBytes < 8L * 1024 * 1024
 
-internal suspend fun finalizeSession(
-    writes: Mutex, session: MutableStateFlow<Session>, file: File,
-    recovering: Boolean, isCurrent: () -> Boolean, save: suspend () -> Session
-) {
-    fun Session.matches() = isCurrent() && stage == Stage.Finalizing && this.file == file
-    val fallback = Session(Stage.Failed, file = file, recovering = recovering, message = "保存失败，录音文件已保留")
-    try {
-        writes.withLock {
-            if (!session.value.matches()) return
-            val result = try {
-                save()
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                fallback.copy(
-                    message = if (file.exists()) fallback.message else "找不到录音文件",
-                    lowSpace = runCatching { file.parentFile?.lowSpace() == true }.getOrDefault(false)
-                )
-            }
-            session.update { if (it.matches()) result else it }
-        }
-    } finally {
-        session.update { if (it.matches()) fallback else it }
-    }
-}
-
-class RecorderApp : Application() {
+class RecorderApp : Application(), RecordingServiceBridge {
     private val db by lazy { Room.databaseBuilder(this, RecordingDb::class.java, "recordings.db")
         .addMigrations(MIGRATION_1_2).build() }
     val dao by lazy { db.recordings() }
     val library by lazy { db.library() }
     val playbackPositions = PlaybackPositions()
-    val session = MutableStateFlow(Session(Stage.Starting))
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val lifecycle by lazy { RecordingLifecycle(filesDir, dao, library, playbackPositions) }
+    override val session get() = lifecycle.session
 
     override fun onCreate() {
         super.onCreate()
         scan()
     }
 
-    private var scanGeneration = 0
-    private val writes = Mutex()
-    private var saving = false
-
-    suspend fun deleteSavedRecording(item: RecordingEntity): String? = writes.withLock {
-        val current = session.value
-        if (current.file?.name == item.fileName &&
-            current.stage in listOf(Stage.Recording, Stage.Paused, Stage.Finalizing)) return@withLock DELETE_FAILED
-        deleteRecording(filesDir, item, dao::byName, library::remove) {
-            playbackPositions.remove(item)
-            session.update { it.afterSavedDeletion(item) }
-        }
-    }
-
-    suspend fun renameSavedRecording(item: RecordingEntity, title: String, now: Long) = writes.withLock {
-        library.renameRecording(item, title, now)
-        session.update { it.afterSavedRename(item, title, now) }
-    }
-
-    fun leaveSaved() {
-        val previous = session.getAndUpdate { it.leaveSaved() }
-        if (previous.stage == Stage.Saved && previous.recovering) scan()
-    }
-
-    fun scan() {
-        session.update { current ->
-            val next = current.beginScan()
-            if (next === current) return
-            next
-        }
-        val generation = ++scanGeneration
-        scope.launch {
-            val result = try {
-                val pending = writes.withLock {
-                    val known = dao.names().toSet()
-                    withContext(Dispatchers.IO) { nextPending(filesDir, known) }
-                }
-                if (pending == null) Session()
-                else Session(Stage.RecoverableInterrupted, recovering = true, message = "发现未正常结束的录音", file = pending)
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                Session(Stage.Failed, message = "暂时无法读取录音，请稍后重试")
-            }
-            session.update { if (generation == scanGeneration && it.stage == Stage.Starting) result else it }
-        }
-    }
-
-    private fun Session.canProcess(target: File) = file == target && !deleting &&
-        (stage == Stage.RecoverableInterrupted || stage == Stage.Failed)
-
-    fun discard(file: File) {
-        session.update {
-            if (!it.canProcess(file)) return
-            it.copy(deleting = true)
-        }
-        val generation = ++scanGeneration
-        scope.launch {
-            val removed = try {
-                writes.withLock {
-                    val current = session.value
-                    if (generation != scanGeneration || current.file != file || !current.deleting) return@launch
-                    withContext(Dispatchers.IO) {
-                        discardPending(filesDir, file, dao.names().toSet())
-                    }
-                }
-            } catch (cancel: CancellationException) {
-                session.update { it.discardFailed(file, generation, scanGeneration) }
-                throw cancel
-            } catch (_: Exception) { false }
-            if (removed) {
-                val latest = session.value
-                if (generation == scanGeneration && latest.deleting && latest.file == file) scan()
-            } else session.update { it.discardFailed(file, generation, scanGeneration) }
-        }
-    }
-
-    fun retry(file: File) {
-        if (session.value.canProcess(file)) finalizeFile(file)
-    }
-
-    fun finalizeFile(file: File, done: () -> Unit = {}) {
-        if (saving) return
-        val previous = session.getAndUpdate {
-            if (it.file != file || it.deleting) return
-            Session(Stage.Finalizing, file = file)
-        }
-        val generation = ++scanGeneration
-        val recovering = previous.recovering
-        saving = true
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                finalizeSession(writes, session, file, recovering, { generation == scanGeneration }) {
-                    val item = withContext(Dispatchers.IO) {
-                        require(isRecordingFile(filesDir, file))
-                        dao.byName(file.name)?.let { return@withContext it }
-                        val ms = MediaMetadataRetriever().use {
-                            it.setDataSource(file.path)
-                            require(it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes")
-                            it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)!!.toLong()
-                        }
-                        require(ms > 0 && file.length() > 0)
-                        val start = file.nameWithoutExtension.toLong()
-                        val finished = System.currentTimeMillis()
-                        require(isRecordingFile(filesDir, file))
-                        dao.saveOnce(RecordingEntity(start, defaultTitle(start, finished), file.name, file.path,
-                            "audio/mp4", ms, file.length(), start, finished, "Saved", "系统默认设备", titleIsCustom = false))
-                    }
-                    Session(Stage.Saved, result = item, recovering = recovering)
-                }
-            } finally {
-                saving = false
-                done()
-            }
-        }
-    }
+    override fun scan() = lifecycle.scan()
+    override fun finalizeFile(file: File, done: () -> Unit) = lifecycle.finalizeFile(file, done)
+    fun leaveSaved() = lifecycle.leaveSaved()
+    fun discard(file: File) = lifecycle.discard(file)
+    fun retry(file: File) = lifecycle.retry(file)
+    suspend fun deleteSavedRecording(item: RecordingEntity) = lifecycle.deleteSavedRecording(item)
+    suspend fun renameSavedRecording(item: RecordingEntity, title: String, now: Long) =
+        lifecycle.renameSavedRecording(item, title, now)
 }
 
 class RecorderViewModel(app: Application) : AndroidViewModel(app) {
