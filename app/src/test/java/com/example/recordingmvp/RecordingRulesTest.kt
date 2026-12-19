@@ -1,5 +1,14 @@
 package com.example.recordingmvp
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.LocalDateTime
 import java.time.ZoneId
 import org.junit.Assert.*
@@ -138,5 +147,94 @@ class RecordingRulesTest {
         repeat(24) { levels = sampleLevels(levels, 10) }
         assertEquals(List(15) { 0f }, levels)
         assertTrue(sampleLevels(levels, -1).isEmpty())
+    }
+
+    @Test fun finalizeExceptionLeavesRetryableStateAndReleasesWriteLock() = runBlocking {
+        val file = temp.newFile("123.m4a")
+        val writes = Mutex()
+        val finalizing = Session(Stage.Finalizing, file = file)
+        val session = MutableStateFlow(finalizing)
+        finalizeSession(writes, session, file, true, { true }) { error("save failed") }
+        assertEquals(Stage.Failed, session.value.stage)
+        assertEquals(file, session.value.file)
+        assertTrue(session.value.recovering)
+        assertFalse(writes.isLocked)
+
+        val saved = Session(Stage.Saved, result = clip(123, 5000))
+        session.value = finalizing
+        finalizeSession(writes, session, file, true, { true }) { saved }
+        assertEquals(saved, session.value)
+    }
+
+    @Test fun cancellingFinalizeWhileWaitingOrSavingLeavesRetryableState() = runBlocking {
+        val file = temp.newFile("123.m4a")
+        val finalizing = Session(Stage.Finalizing, file = file)
+        for (waiting in listOf(false, true)) {
+            val writes = Mutex(locked = waiting)
+            val session = MutableStateFlow(finalizing)
+            val job = launch(start = CoroutineStart.UNDISPATCHED) {
+                finalizeSession(writes, session, file, false, { true }) {
+                    if (waiting) error("should not acquire the lock")
+                    CompletableDeferred<Session>().await()
+                }
+            }
+            val cancelled = CompletableDeferred<Throwable?>()
+            job.invokeOnCompletion { cancelled.complete(it) }
+            job.cancelAndJoin()
+            assertTrue(cancelled.await() is CancellationException)
+            assertEquals(Stage.Failed, session.value.stage)
+            assertEquals(file, session.value.file)
+            if (waiting) writes.unlock()
+            assertFalse(writes.isLocked)
+        }
+    }
+
+    @Test fun staleFinalizeCannotPublishAfterGenerationOrIdentityChanges() = runBlocking {
+        val file = temp.newFile("123.m4a")
+        val initial = Session(Stage.Finalizing, file = file)
+        val saved = Session(Stage.Saved, result = clip(123, 5000))
+        val otherFile = temp.newFile("456.m4a")
+        for ((generationChanged, replacement) in listOf(
+            true to initial, false to Session(), false to initial.copy(file = otherFile)
+        )) {
+            val session = MutableStateFlow(initial)
+            var isCurrent = true
+            finalizeSession(Mutex(), session, file, false, { isCurrent }) {
+                session.value = replacement
+                isCurrent = !generationChanged
+                saved
+            }
+            assertEquals(replacement, session.value)
+        }
+    }
+
+    @Test fun waitingDeleteRunsAfterSavedPublicationAndClearsIt() = runBlocking {
+        val file = temp.newFile("123.m4a")
+        val item = clip(123, 5000).copy(fileName = file.name, path = file.path)
+        val writes = Mutex()
+        val session = MutableStateFlow(Session(Stage.Finalizing, file = file))
+        val continueSave = CompletableDeferred<Unit>()
+        val save = launch(start = CoroutineStart.UNDISPATCHED) {
+            finalizeSession(writes, session, file, false, { true }) {
+                continueSave.await()
+                Session(Stage.Saved, result = item)
+            }
+        }
+        val delete = launch(start = CoroutineStart.UNDISPATCHED) {
+            writes.withLock {
+                assertEquals(Stage.Saved, session.value.stage)
+                val error = deleteRecording(temp.root, item, { item }, { _, _ -> 1 }) {
+                    session.value = session.value.afterSavedDeletion(item)
+                }
+                assertNull(error)
+            }
+        }
+        assertEquals(Stage.Finalizing, session.value.stage)
+        assertTrue(file.exists())
+        continueSave.complete(Unit)
+        save.join()
+        delete.join()
+        assertEquals(Session(), session.value)
+        assertFalse(file.exists())
     }
 }

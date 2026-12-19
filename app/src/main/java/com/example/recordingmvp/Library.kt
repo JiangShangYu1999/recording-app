@@ -9,7 +9,11 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 
 @Dao
 interface LibraryDao {
@@ -66,6 +70,35 @@ fun removeSavedAudio(dir: File, item: RecordingEntity): Boolean {
     if (item.fileName != "${item.id}.m4a" || file != File(dir, item.fileName)) return false
     if (isRecordingFile(dir, file) && file.delete()) return true
     return Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+}
+
+internal const val DELETE_FAILED = "删除失败，录音仍保留。"
+private const val DELETE_ROW_FAILED = "录音文件已移除，记录删除失败，请重试。"
+
+internal suspend fun deleteRecording(
+    dir: File,
+    item: RecordingEntity,
+    lookup: suspend (String) -> RecordingEntity?,
+    remove: suspend (Long, String) -> Int,
+    onDeleted: () -> Unit
+): String? = withContext(NonCancellable) {
+    var error = DELETE_FAILED
+    try {
+        withContext(Dispatchers.IO) {
+            val current = checkNotNull(lookup(item.fileName))
+            check(item.sameRecording(current))
+            check(removeSavedAudio(dir, current))
+            error = DELETE_ROW_FAILED
+            // Future AI child rows must be removed in the same database transaction.
+            check(remove(item.id, item.fileName) == 1)
+        }
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        return@withContext error
+    }
+    onDeleted()
+    null
 }
 
 enum class Panel { Menu, Info, Rename, Delete }

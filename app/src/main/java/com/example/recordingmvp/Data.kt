@@ -12,6 +12,8 @@ import java.text.SimpleDateFormat
 import java.util.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 @Entity
 data class RecordingEntity(
@@ -85,9 +87,18 @@ fun Session.beginScan() = when (stage) {
 
 fun Session.leaveSaved() = if (stage == Stage.Saved) Session() else this
 
+internal fun Session.afterSavedDeletion(item: RecordingEntity) =
+    if (stage == Stage.Saved && item.sameRecording(result)) Session() else this
+
+internal fun Session.afterSavedRename(item: RecordingEntity, title: String, now: Long): Session {
+    val saved = result ?: return this
+    if (stage != Stage.Saved || !item.sameRecording(saved)) return this
+    return copy(result = saved.copy(title = title.trim(), titleIsCustom = true, updatedAt = now))
+}
+
 fun Session.discardFailed(target: File, generation: Int, latest: Int) =
     if (generation == latest && file == target && deleting)
-        copy(deleting = false, message = "删除失败，录音仍保留。")
+        copy(deleting = false, message = DELETE_FAILED)
     else this
 
 fun Session.afterPermissionCheck(granted: Boolean): Session {
@@ -99,6 +110,32 @@ fun Session.afterPermissionCheck(granted: Boolean): Session {
 fun date(time: Long, pattern: String) = SimpleDateFormat(pattern, Locale.getDefault()).format(Date(time))
 // During continuous capture count only immediately writable space, without evicting caches.
 fun File.lowSpace() = android.os.StatFs(absolutePath).availableBytes < 8L * 1024 * 1024
+
+internal suspend fun finalizeSession(
+    writes: Mutex, session: MutableStateFlow<Session>, file: File,
+    recovering: Boolean, isCurrent: () -> Boolean, save: suspend () -> Session
+) {
+    fun Session.matches() = isCurrent() && stage == Stage.Finalizing && this.file == file
+    val fallback = Session(Stage.Failed, file = file, recovering = recovering, message = "保存失败，录音文件已保留")
+    try {
+        writes.withLock {
+            if (!session.value.matches()) return
+            val result = try {
+                save()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                fallback.copy(
+                    message = if (file.exists()) fallback.message else "找不到录音文件",
+                    lowSpace = runCatching { file.parentFile?.lowSpace() == true }.getOrDefault(false)
+                )
+            }
+            session.update { if (it.matches()) result else it }
+        }
+    } finally {
+        session.update { if (it.matches()) fallback else it }
+    }
+}
 
 class RecorderApp : Application() {
     private val db by lazy { Room.databaseBuilder(this, RecordingDb::class.java, "recordings.db")
@@ -115,7 +152,23 @@ class RecorderApp : Application() {
     }
 
     private var scanGeneration = 0
+    private val writes = Mutex()
     private var saving = false
+
+    suspend fun deleteSavedRecording(item: RecordingEntity): String? = writes.withLock {
+        val current = session.value
+        if (current.file?.name == item.fileName &&
+            current.stage in listOf(Stage.Recording, Stage.Paused, Stage.Finalizing)) return@withLock DELETE_FAILED
+        deleteRecording(filesDir, item, dao::byName, library::remove) {
+            playbackPositions.remove(item)
+            session.update { it.afterSavedDeletion(item) }
+        }
+    }
+
+    suspend fun renameSavedRecording(item: RecordingEntity, title: String, now: Long) = writes.withLock {
+        library.renameRecording(item, title, now)
+        session.update { it.afterSavedRename(item, title, now) }
+    }
 
     fun leaveSaved() {
         val previous = session.getAndUpdate { it.leaveSaved() }
@@ -131,10 +184,14 @@ class RecorderApp : Application() {
         val generation = ++scanGeneration
         scope.launch {
             val result = try {
-                val known = dao.names().toSet()
-                val pending = withContext(Dispatchers.IO) { nextPending(filesDir, known) }
+                val pending = writes.withLock {
+                    val known = dao.names().toSet()
+                    withContext(Dispatchers.IO) { nextPending(filesDir, known) }
+                }
                 if (pending == null) Session()
                 else Session(Stage.RecoverableInterrupted, recovering = true, message = "发现未正常结束的录音", file = pending)
+            } catch (cancel: CancellationException) {
+                throw cancel
             } catch (_: Exception) {
                 Session(Stage.Failed, message = "暂时无法读取录音，请稍后重试")
             }
@@ -153,9 +210,16 @@ class RecorderApp : Application() {
         val generation = ++scanGeneration
         scope.launch {
             val removed = try {
-                withContext(Dispatchers.IO) {
-                    discardPending(filesDir, file, dao.names().toSet())
+                writes.withLock {
+                    val current = session.value
+                    if (generation != scanGeneration || current.file != file || !current.deleting) return@launch
+                    withContext(Dispatchers.IO) {
+                        discardPending(filesDir, file, dao.names().toSet())
+                    }
                 }
+            } catch (cancel: CancellationException) {
+                session.update { it.discardFailed(file, generation, scanGeneration) }
+                throw cancel
             } catch (_: Exception) { false }
             if (removed) {
                 val latest = session.value
@@ -174,35 +238,33 @@ class RecorderApp : Application() {
             if (it.file != file || it.deleting) return
             Session(Stage.Finalizing, file = file)
         }
-        saving = true
         val generation = ++scanGeneration
         val recovering = previous.recovering
-        scope.launch {
-            val result = try {
-                val item = withContext(Dispatchers.IO) {
-                    require(isRecordingFile(filesDir, file))
-                    dao.byName(file.name)?.let { return@withContext it }
-                    val ms = MediaMetadataRetriever().use {
-                        it.setDataSource(file.path)
-                        require(it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes")
-                        it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)!!.toLong()
+        saving = true
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                finalizeSession(writes, session, file, recovering, { generation == scanGeneration }) {
+                    val item = withContext(Dispatchers.IO) {
+                        require(isRecordingFile(filesDir, file))
+                        dao.byName(file.name)?.let { return@withContext it }
+                        val ms = MediaMetadataRetriever().use {
+                            it.setDataSource(file.path)
+                            require(it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes")
+                            it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)!!.toLong()
+                        }
+                        require(ms > 0 && file.length() > 0)
+                        val start = file.nameWithoutExtension.toLong()
+                        val finished = System.currentTimeMillis()
+                        require(isRecordingFile(filesDir, file))
+                        dao.saveOnce(RecordingEntity(start, defaultTitle(start, finished), file.name, file.path,
+                            "audio/mp4", ms, file.length(), start, finished, "Saved", "系统默认设备", titleIsCustom = false))
                     }
-                    require(ms > 0 && file.length() > 0)
-                    val start = file.nameWithoutExtension.toLong()
-                    val finished = System.currentTimeMillis()
-                    require(isRecordingFile(filesDir, file))
-                    dao.saveOnce(RecordingEntity(start, defaultTitle(start, finished), file.name, file.path,
-                        "audio/mp4", ms, file.length(), start, finished, "Saved", "系统默认设备", titleIsCustom = false))
+                    Session(Stage.Saved, result = item, recovering = recovering)
                 }
-                Session(Stage.Saved, result = item, recovering = recovering)
-            } catch (_: Exception) {
-                Session(Stage.Failed, recovering = recovering, message = if (file.exists()) "保存失败，录音文件已保留" else "找不到录音文件", file = file, lowSpace = filesDir.lowSpace())
+            } finally {
+                saving = false
+                done()
             }
-            session.update {
-                if (generation == scanGeneration && it.stage == Stage.Finalizing && it.file == file) result else it
-            }
-            saving = false
-            done()
         }
     }
 }
@@ -235,30 +297,15 @@ class RecorderViewModel(app: Application) : AndroidViewModel(app) {
         val deleting = action.panel == Panel.Delete
         active.value = action
         viewModelScope.launch {
-            val now = System.currentTimeMillis()
-            var error = if (deleting) "删除失败，录音仍保留。" else "保存失败，标题已保留。"
+            val error = if (deleting) DELETE_FAILED else "保存失败，标题已保留。"
             try {
                 if (deleting) {
-                    withContext(Dispatchers.IO) {
-                        val current = store.dao.byName(item.fileName)
-                        check(item.sameRecording(current))
-                        check(removeSavedAudio(store.filesDir, item))
-                        error = "录音文件已移除，记录删除失败，请重试。"
-                        // Future transcript and speaker rows belong in the same Room deletion transaction.
-                        check(store.library.remove(item.id, item.fileName) == 1)
+                    store.deleteSavedRecording(item)?.let { failure ->
+                        active.value = action.copy(busy = false, error = failure)
+                        return@launch
                     }
-                    store.playbackPositions.remove(item)
                 } else {
-                    store.library.renameRecording(item, requireNotNull(text), now)
-                }
-                // A background save may still have a result screen waiting to be opened.
-                store.session.update { current ->
-                    val saved = current.result
-                    when {
-                        saved == null || !item.sameRecording(saved) -> current
-                        deleting -> Session()
-                        else -> current.copy(result = saved.copy(title = requireNotNull(text).trim(), titleIsCustom = true, updatedAt = now))
-                    }
+                    store.renameSavedRecording(item, requireNotNull(text), System.currentTimeMillis())
                 }
                 active.value = null
             } catch (cancel: CancellationException) {

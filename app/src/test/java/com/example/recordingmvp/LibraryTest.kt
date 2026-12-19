@@ -102,4 +102,79 @@ class LibraryTest {
         assertFalse(removeSavedAudio(temp.root, clip(folder)))
         assertTrue(folder.exists())
     }
+
+    @Test fun deletionChecksIdentityBeforeTouchingFile() = runBlocking {
+        val file = temp.newFile("123.m4a")
+        val item = clip(file)
+        val error = deleteRecording(temp.root, item, { item.copy(id = 124) },
+            { _, _ -> error("unexpected row deletion") }, { error("unexpected cleanup") })
+        assertEquals(DELETE_FAILED, error)
+        assertTrue(file.exists())
+    }
+
+    @Test fun missingFileStillDeletesDatabaseRow() = runBlocking {
+        val item = clip(temp.root.resolve("123.m4a"))
+        val calls = mutableListOf<String>()
+        val error = deleteRecording(temp.root, item, {
+            calls += "lookup"
+            item
+        }, { id, name ->
+            assertEquals(item.id, id)
+            assertEquals(item.fileName, name)
+            calls += "remove"
+            1
+        }, { calls += "cleanup" })
+        assertNull(error)
+        assertEquals(listOf("lookup", "remove", "cleanup"), calls)
+    }
+
+    @Test fun rowFailureKeepsSavedAndPlaybackUntilMissingFileRetrySucceeds() = runBlocking {
+        for (throws in listOf(false, true)) {
+            val dir = temp.newFolder()
+            val file = dir.resolve("123.m4a").apply { writeText("fixture") }
+            val item = clip(file)
+            val positions = PlaybackPositions()
+            val position = positions.forRecording(item).apply { save(Playback(5000, 2000)) }
+            val saved = Session(Stage.Saved, result = item)
+            var session = saved
+            var row: RecordingEntity? = item
+            val cleanup = {
+                assertNull(row)
+                positions.remove(item)
+                session = session.afterSavedDeletion(item)
+            }
+            val failure = deleteRecording(dir, item, { row }, { _, _ ->
+                assertFalse(file.exists())
+                if (throws) error("database unavailable")
+                0
+            }, cleanup)
+            assertEquals("录音文件已移除，记录删除失败，请重试。", failure)
+            assertSame(saved, session)
+            assertSame(position, positions.forRecording(item))
+            assertEquals(2000L, position.restore(5000).position)
+
+            val retry = deleteRecording(dir, item, { row }, { _, _ ->
+                assertFalse(file.exists())
+                row = null
+                1
+            }, cleanup)
+            assertNull(retry)
+            assertEquals(Session(), session)
+            assertEquals(0L, positions.forRecording(item).restore(5000).position)
+        }
+    }
+
+    @Test fun savedSessionChangesOnlyForMatchingIdentity() {
+        val item = clip(File("123.m4a"))
+        val saved = Session(Stage.Saved, result = item, recovering = true)
+        val otherId = item.copy(id = 124)
+        val otherFile = item.copy(fileName = "124.m4a")
+        for (other in listOf(otherId, otherFile)) {
+            assertSame(saved, saved.afterSavedDeletion(other))
+            assertSame(saved, saved.afterSavedRename(other, "新标题", 999))
+        }
+        val renamed = saved.afterSavedRename(item, " 采访 ", 999)
+        assertEquals(saved.copy(result = item.copy(title = "采访", titleIsCustom = true, updatedAt = 999)), renamed)
+        assertEquals(Session(), renamed.afterSavedDeletion(item))
+    }
 }
