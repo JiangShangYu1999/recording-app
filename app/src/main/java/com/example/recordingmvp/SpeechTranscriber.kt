@@ -1,6 +1,6 @@
 package com.example.recordingmvp
 
-internal interface SpeechTranscriber {
+internal fun interface SpeechTranscriber {
     suspend fun transcribe(request: TranscriptionRequest): TranscriptionOutcome
 }
 

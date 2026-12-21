@@ -13,16 +13,24 @@ internal class TranscriptionRepository(private val db: RecordingDb) {
     fun watchSuccessfulSegments(recordingId: Long) =
         dao.watchSuccessfulSegments(recordingId, TYPE, AiJobStatus.SUCCEEDED.name)
 
-    /**
-     * Call once at app startup, before any transcription execution can start in this process.
-     * A scan during live execution could mark a running attempt as interrupted.
-     */
-    suspend fun recoverInterruptedJobs(now: Long): Int = db.withTransaction {
+    // Only the app's startup Deferred and recovery tests construct this entry point.
+    class Startup(db: RecordingDb) {
+        val repository = TranscriptionRepository(db)
+
+        suspend fun recoverInterruptedJobs(now: Long): Int = repository.recoverInterruptedJobs(now)
+    }
+
+    private suspend fun recoverInterruptedJobs(now: Long): Int = db.withTransaction {
         val interrupted = TranscriptionOutcome.Failure(TranscriptionError.ENGINE_UNAVAILABLE, retryable = true)
         dao.jobsWithStatus(TYPE, AiJobStatus.PROCESSING.name).count { job ->
             markFailed(job, interrupted, now)
         }
     }
+
+    suspend fun dueJobs(now: Long) =
+        dao.dueJobs(TYPE, AiJobStatus.QUEUED.name, AiJobStatus.FAILED.name, now)
+
+    suspend fun recording(id: Long) = dao.recording(id)
 
     /**
      * Reuses an active task or the latest failed task for automatic scheduling.
@@ -91,6 +99,11 @@ internal class TranscriptionRepository(private val db: RecordingDb) {
 
     suspend fun cancel(jobId: Long, now: Long): Boolean = db.withTransaction {
         val job = job(jobId) ?: return@withTransaction false
+        transition(job, AiJobStatus.CANCELLED, now)
+    }
+
+    suspend fun cancelAttempt(attempt: TranscriptionAttempt, now: Long): Boolean = db.withTransaction {
+        val job = processing(attempt) ?: return@withTransaction false
         transition(job, AiJobStatus.CANCELLED, now)
     }
 

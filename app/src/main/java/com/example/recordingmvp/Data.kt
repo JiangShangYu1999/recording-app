@@ -17,6 +17,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
 
 @Entity
 data class RecordingEntity(
@@ -124,14 +125,17 @@ class RecorderApp : Application(), RecordingServiceBridge {
         .addMigrations(MIGRATION_1_2, MIGRATION_2_3).build() }
     val dao by lazy { db.recordings() }
     val library by lazy { db.library() }
-    internal val transcriptionExecutions = TranscriptionExecutions()
+    private val transcriptionExecutions = TranscriptionExecutions()
+    private val transcriptionDrain = Mutex()
     private val transcriptionStartup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         .async(start = CoroutineStart.LAZY) {
-            TranscriptionRepository(db).also { it.recoverInterruptedJobs(System.currentTimeMillis()) }
+            val startup = TranscriptionRepository.Startup(db)
+            startup.recoverInterruptedJobs(System.currentTimeMillis())
+            startup.repository
         }
     val playbackPositions = PlaybackPositions()
     private val lifecycle by lazy {
-        RecordingLifecycle(filesDir, dao, library, playbackPositions, transcriptionExecutions)
+        RecordingLifecycle(filesDir, dao, library, playbackPositions::remove, transcriptionExecutions)
     }
     override val session get() = lifecycle.session
 
@@ -141,8 +145,11 @@ class RecorderApp : Application(), RecordingServiceBridge {
         scan()
     }
 
-    // Future executors must wait for recovery before accessing the repository.
     internal suspend fun transcriptionRepository() = transcriptionStartup.await()
+
+    internal fun transcriptionCoordinator(transcriber: SpeechTranscriber) = TranscriptionCoordinator(
+        ::transcriptionRepository, transcriptionExecutions, transcriptionDrain, filesDir, transcriber
+    )
 
     override fun scan() = lifecycle.scan()
     override fun finalizeFile(file: File, done: () -> Unit) = lifecycle.finalizeFile(file, done)

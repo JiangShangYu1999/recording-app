@@ -90,11 +90,24 @@ internal interface TranscriptionDao {
     @Query("SELECT EXISTS(SELECT 1 FROM RecordingEntity WHERE id = :id)")
     suspend fun recordingExists(id: Long): Boolean
 
+    @Query("SELECT * FROM RecordingEntity WHERE id = :id")
+    suspend fun recording(id: Long): RecordingEntity?
+
     @Query("SELECT * FROM AiJobEntity WHERE id = :id")
     suspend fun job(id: Long): AiJobEntity?
 
     @Query("SELECT * FROM AiJobEntity WHERE type = :type AND status = :status")
     suspend fun jobsWithStatus(type: String, status: String): List<AiJobEntity>
+
+    @Query("""
+        SELECT * FROM AiJobEntity
+        WHERE type = :type AND attemptCount < maxAttempts AND (
+            (status = :queued AND (availableAt IS NULL OR availableAt <= :now))
+            OR (status = :failed AND availableAt <= :now)
+        )
+        ORDER BY id ASC
+    """)
+    suspend fun dueJobs(type: String, queued: String, failed: String, now: Long): List<AiJobEntity>
 
     @Query("""
         SELECT id FROM AiJobEntity WHERE recordingId = :recordingId AND type = :type AND status IN (:statuses)

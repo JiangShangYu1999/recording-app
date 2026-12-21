@@ -5,6 +5,7 @@ import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -67,8 +69,9 @@ class TranscriptionRepositoryTest {
         val first = start()
         db.close()
         db = Room.databaseBuilder(context, RecordingDb::class.java, path).build()
-        val restarted = TranscriptionRepository(db)
-        assertEquals(1, restarted.recoverInterruptedJobs(3))
+        val startup = TranscriptionRepository.Startup(db)
+        val restarted = startup.repository
+        assertEquals(1, startup.recoverInterruptedJobs(3))
         val recovered = requireNotNull(restarted.watchLatest(recording.id).first())
         assertEquals(AiJobStatus.FAILED.name, recovered.status)
         assertEquals(1, recovered.attemptCount)
@@ -80,7 +83,7 @@ class TranscriptionRepositoryTest {
         assertFalse(restarted.complete(first, success, 4))
         assertFalse(restarted.fail(first, failure, 4))
         assertEquals(0, rowCount("TranscriptSegmentEntity"))
-        assertEquals(0, restarted.recoverInterruptedJobs(5))
+        assertEquals(0, startup.recoverInterruptedJobs(5))
         assertEquals(recovered, restarted.watchLatest(recording.id).first())
 
         assertFalse(restarted.retry(first.jobId, 30_002))
@@ -88,12 +91,12 @@ class TranscriptionRepositoryTest {
         val second = requireNotNull(restarted.start(first.jobId, 30_003))
         assertEquals(2, second.number)
         assertFalse(restarted.complete(first, success, 30_004))
-        assertEquals(1, restarted.recoverInterruptedJobs(30_004))
+        assertEquals(1, startup.recoverInterruptedJobs(30_004))
         assertEquals(90_004L, db.transcription().job(second.jobId)?.availableAt)
         assertTrue(restarted.retry(second.jobId, 90_004))
         assertEquals(3, requireNotNull(restarted.start(second.jobId, 90_004)).number)
 
-        assertEquals(1, restarted.recoverInterruptedJobs(90_005))
+        assertEquals(1, startup.recoverInterruptedJobs(90_005))
         val exhausted = requireNotNull(restarted.watchLatest(recording.id).first())
         assertEquals(AiJobStatus.FAILED.name, exhausted.status)
         assertEquals(3, exhausted.attemptCount)
@@ -113,7 +116,7 @@ class TranscriptionRepositoryTest {
             status = AiJobStatus.PROCESSING.name, attemptCount = 1, createdAt = 1, updatedAt = 1)
         val inserted = untouched.map { it.copy(id = dao.insertJob(it)) }
 
-        assertEquals(1, repository.recoverInterruptedJobs(3))
+        assertEquals(1, TranscriptionRepository.Startup(db).recoverInterruptedJobs(3))
         assertEquals(AiJobStatus.FAILED.name, dao.job(interrupted.jobId)?.status)
         assertEquals(inserted, inserted.map { dao.job(it.id) })
     }
@@ -123,7 +126,7 @@ class TranscriptionRepositoryTest {
         val executions = TranscriptionExecutions()
         val positions = PlaybackPositions()
         val position = positions.forRecording(recording)
-        val lifecycle = RecordingLifecycle(files.root, db.recordings(), db.library(), positions, executions)
+        val lifecycle = RecordingLifecycle(files.root, db.recordings(), db.library(), positions::remove, executions)
         val started = CompletableDeferred<TranscriptionAttempt>()
         val listed = CompletableDeferred<Unit>()
         val refreshed = async {
@@ -173,7 +176,7 @@ class TranscriptionRepositoryTest {
         val executions = TranscriptionExecutions()
         val positions = PlaybackPositions()
         val position = positions.forRecording(recording)
-        val lifecycle = RecordingLifecycle(files.root, db.recordings(), db.library(), positions, executions)
+        val lifecycle = RecordingLifecycle(files.root, db.recordings(), db.library(), positions::remove, executions)
         val worker = launch(start = CoroutineStart.UNDISPATCHED) {
             executions.track(recording.id) { awaitCancellation() }
         }
@@ -223,6 +226,225 @@ class TranscriptionRepositoryTest {
         }
         assertEquals(0, executions.cancelRecording(otherId))
     }
+
+    @Test fun playbackCleanupFailureCannotChangeCommittedDeletion() = runBlocking {
+        val executions = TranscriptionExecutions()
+        val lifecycle = RecordingLifecycle(files.root, db.recordings(), db.library(),
+            { error("test playback cleanup failure") }, executions)
+        lifecycle.session.value = Session(stage = Stage.Saved, result = recording)
+        val worker = launch(start = CoroutineStart.UNDISPATCHED) {
+            executions.track(recording.id) { awaitCancellation() }
+        }
+        try {
+            assertNull(lifecycle.deleteSavedRecording(recording))
+            withTimeout(10_000) { worker.join() }
+            assertTrue(worker.isCancelled)
+            assertNull(db.recordings().byName(recording.fileName))
+            assertFalse(File(recording.path).exists())
+            assertEquals(Stage.Idle, lifecycle.session.value.stage)
+        } finally {
+            worker.cancelAndJoin()
+        }
+    }
+
+    @Test fun coordinatorWaitsForOneStartupScanThenPublishesOrderedSegments() = runBlocking {
+        val jobId = requireNotNull(repository.enqueue(recording.id, 1))
+        val releaseStartup = CompletableDeferred<Unit>()
+        val waitingForStartup = CompletableDeferred<Unit>()
+        var recoveryRuns = 0
+        val startup = async(start = CoroutineStart.LAZY) {
+            releaseStartup.await()
+            val opening = TranscriptionRepository.Startup(db)
+            opening.recoverInterruptedJobs(2)
+            recoveryRuns++
+            opening.repository
+        }
+        val requests = mutableListOf<TranscriptionRequest>()
+        val coordinator = TranscriptionCoordinator(
+            { waitingForStartup.complete(Unit); startup.await() }, TranscriptionExecutions(),
+            Mutex(), files.root, SpeechTranscriber { request -> requests += request; success }, { 3 }
+        )
+        val drain = async { coordinator.runDueJobsOnce() }
+        try {
+            withTimeout(10_000) { waitingForStartup.await() }
+            assertEquals(AiJobStatus.QUEUED.name, db.transcription().job(jobId)?.status)
+            assertFalse(drain.isCompleted)
+            assertTrue(requests.isEmpty())
+            releaseStartup.complete(Unit)
+            assertEquals(1, withTimeout(10_000) { drain.await() })
+            assertEquals(0, coordinator.runDueJobsOnce())
+            assertEquals(1, recoveryRuns)
+            assertEquals(listOf(TranscriptionRequest(jobId, recording.id, recording.fileName,
+                recording.path, recording.mime, recording.durationMs)), requests)
+            assertEquals(AiJobStatus.SUCCEEDED.name, db.transcription().job(jobId)?.status)
+            assertEquals(listOf("第一句", "第二句"),
+                repository.watchSuccessfulSegments(recording.id).first().map { it.text })
+        } finally {
+            drain.cancelAndJoin()
+            startup.cancelAndJoin()
+        }
+    }
+
+    @Test fun coordinatorRetriesFromFinishTimeAndStopsAtAttemptLimit() = runBlocking {
+        val jobId = requireNotNull(repository.enqueue(recording.id, 1))
+        var now = 10L
+        var calls = 0
+        val coordinator = coordinator(clock = { now }) {
+            calls++
+            now += 100L
+            failure
+        }
+        assertEquals(1, coordinator.runDueJobsOnce())
+        val first = requireNotNull(db.transcription().job(jobId))
+        assertEquals(AiJobStatus.FAILED.name, first.status)
+        assertEquals(1, first.attemptCount)
+        assertEquals(30_110L, first.availableAt)
+        now = 30_109
+        assertEquals(0, coordinator.runDueJobsOnce())
+        assertEquals(first, db.transcription().job(jobId))
+        now = 30_110
+        assertEquals(1, coordinator.runDueJobsOnce())
+        val second = requireNotNull(db.transcription().job(jobId))
+        assertEquals(2, second.attemptCount)
+        assertEquals(90_210L, second.availableAt)
+        now = 90_210
+        assertEquals(1, coordinator.runDueJobsOnce())
+        now = 200_000
+        assertEquals(0, coordinator.runDueJobsOnce())
+        val exhausted = requireNotNull(db.transcription().job(jobId))
+        assertEquals(AiJobStatus.FAILED.name, exhausted.status)
+        assertEquals(3, exhausted.attemptCount)
+        assertNull(exhausted.availableAt)
+        assertEquals(3, calls)
+        assertEquals(1, rowCount("AiJobEntity"))
+    }
+
+    @Test fun permanentEngineFailureAndMissingAudioDoNotRetry() = runBlocking {
+        val unavailable = recording.copy(id = 1002, fileName = "1002.m4a", path = files.root.resolve("1002.m4a").path)
+        db.recordings().insert(unavailable)
+        val permanentId = requireNotNull(repository.enqueue(recording.id, 1))
+        val missingId = requireNotNull(repository.enqueue(unavailable.id, 1))
+        var now = 2L
+        val requests = mutableListOf<Long>()
+        val coordinator = coordinator(clock = { now }) { request ->
+            requests += request.recordingId
+            failure.copy(retryable = false)
+        }
+        assertEquals(2, coordinator.runDueJobsOnce())
+        now = 100_000
+        assertEquals(0, coordinator.runDueJobsOnce())
+        for ((id, error) in listOf(permanentId to TranscriptionError.ENGINE_UNAVAILABLE,
+            missingId to TranscriptionError.AUDIO_UNAVAILABLE)) {
+            val job = requireNotNull(db.transcription().job(id))
+            assertEquals(AiJobStatus.FAILED.name, job.status)
+            assertEquals(error.name, job.errorCode)
+            assertEquals(error.displayMessage, job.errorMessage)
+            assertEquals(1, job.attemptCount)
+            assertNull(job.availableAt)
+        }
+        assertEquals(listOf(recording.id), requests)
+        assertEquals(0, rowCount("TranscriptSegmentEntity"))
+    }
+
+    @Test fun concurrentDrainsShareOneExecutionAndIgnoreJobsOutsideFirstSnapshot() = runBlocking {
+        val jobId = requireNotNull(repository.enqueue(recording.id, 1))
+        val mutex = Mutex()
+        val executing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val first = async {
+            coordinator(drain = mutex) {
+                executing.complete(Unit)
+                release.await()
+                success
+            }.runDueJobsOnce()
+        }
+        val secondAudio = files.newFile("1002.m4a").apply { writeText("test audio") }
+        val secondRecording = recording.copy(id = 1002, fileName = secondAudio.name, path = secondAudio.path)
+        try {
+            withTimeout(10_000) { executing.await() }
+            db.recordings().insert(secondRecording)
+            val secondId = requireNotNull(repository.enqueue(secondRecording.id, 1))
+            val secondEntered = CompletableDeferred<Unit>()
+            val second = async(start = CoroutineStart.UNDISPATCHED) {
+                TranscriptionCoordinator(
+                    { assertTrue(release.isCompleted); repository }, TranscriptionExecutions(), mutex,
+                    files.root, SpeechTranscriber { request ->
+                        assertEquals(secondId, request.jobId)
+                        secondEntered.complete(Unit)
+                        success
+                    }, { 2 }
+                ).runDueJobsOnce()
+            }
+            assertFalse(secondEntered.isCompleted)
+            assertNull(repository.start(jobId, 2))
+            release.complete(Unit)
+            assertEquals(1, withTimeout(10_000) { first.await() })
+            assertEquals(1, withTimeout(10_000) { second.await() })
+            assertEquals(1, db.transcription().job(jobId)?.attemptCount)
+            assertEquals(1, db.transcription().job(secondId)?.attemptCount)
+        } finally {
+            first.cancelAndJoin()
+        }
+    }
+
+    @Test fun coordinatorDeletionCancelsEngineAndRejectsLateCompletion() = runBlocking {
+        val jobId = requireNotNull(repository.enqueue(recording.id, 1))
+        val executions = TranscriptionExecutions()
+        val lifecycle = RecordingLifecycle(files.root, db.recordings(), db.library(),
+            PlaybackPositions()::remove, executions)
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val worker = launch {
+            coordinator(executions = executions) {
+                started.complete(Unit)
+                try {
+                    awaitCancellation()
+                } catch (_: CancellationException) {
+                    withContext(NonCancellable) {
+                        assertFalse(repository.complete(TranscriptionAttempt(jobId, 1), success, 4))
+                        assertFalse(repository.fail(TranscriptionAttempt(jobId, 1), failure, 4))
+                    }
+                    cancelled.complete(Unit)
+                    success
+                }
+            }.runDueJobsOnce()
+        }
+        try {
+            withTimeout(10_000) { started.await() }
+            assertNull(lifecycle.deleteSavedRecording(recording))
+            withTimeout(10_000) {
+                cancelled.await()
+                worker.join()
+            }
+            assertTrue(worker.isCancelled)
+            assertEquals(0, rowCount("AiJobEntity"))
+            assertEquals(0, rowCount("TranscriptSegmentEntity"))
+            assertEquals(0, executions.cancelRecording(recording.id))
+        } finally {
+            worker.cancelAndJoin()
+        }
+    }
+
+    @Test fun engineCancellationPropagatesAndDoesNotLeaveAProcessingTask() = runBlocking {
+        val jobId = requireNotNull(repository.enqueue(recording.id, 1))
+        try {
+            coordinator { throw CancellationException("test engine cancellation") }.runDueJobsOnce()
+            fail("Expected cancellation")
+        } catch (_: CancellationException) {
+            val job = requireNotNull(db.transcription().job(jobId))
+            assertEquals(AiJobStatus.CANCELLED.name, job.status)
+            assertEquals(1, job.attemptCount)
+            assertNull(job.errorCode)
+            assertNull(job.availableAt)
+        }
+    }
+
+    private fun coordinator(
+        executions: TranscriptionExecutions = TranscriptionExecutions(),
+        drain: Mutex = Mutex(),
+        clock: () -> Long = { 2 },
+        engine: SpeechTranscriber
+    ) = TranscriptionCoordinator({ repository }, executions, drain, files.root, engine, clock)
 
     @Test fun concurrentEnqueueReusesQueuedWaitingAndProcessingJob() = runBlocking {
         val ids = coroutineScope {

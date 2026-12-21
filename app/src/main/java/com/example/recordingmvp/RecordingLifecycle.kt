@@ -1,6 +1,7 @@
 package com.example.recordingmvp
 
 import android.media.MediaMetadataRetriever
+import android.util.Log
 import java.io.File
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,7 +20,7 @@ internal class RecordingLifecycle(
     private val filesDir: File,
     private val dao: Recordings,
     private val library: LibraryDao,
-    private val playbackPositions: PlaybackPositions,
+    private val clearPlaybackPosition: (RecordingEntity) -> Unit,
     private val transcriptionExecutions: TranscriptionExecutions
 ) {
     val session = MutableStateFlow(Session(Stage.Starting))
@@ -35,8 +36,18 @@ internal class RecordingLifecycle(
             current.stage in listOf(Stage.Recording, Stage.Paused, Stage.Finalizing)) return@withLock DELETE_FAILED
         deleteRecording(filesDir, item, dao::byName, library::remove) {
             transcriptionExecutions.cancelRecording(item.id)
-            playbackPositions.remove(item)
-            session.update { it.afterSavedDeletion(item) }
+            cleanAfterDeletion("Playback position cleanup failed") { clearPlaybackPosition(item) }
+            cleanAfterDeletion("Session cleanup failed") { session.update { it.afterSavedDeletion(item) } }
+        }
+    }
+
+    private inline fun cleanAfterDeletion(message: String, clean: () -> Unit) {
+        try {
+            clean()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            Log.w("RecordingLifecycle", message)
         }
     }
 
