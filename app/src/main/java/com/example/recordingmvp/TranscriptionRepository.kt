@@ -14,6 +14,17 @@ internal class TranscriptionRepository(private val db: RecordingDb) {
         dao.watchSuccessfulSegments(recordingId, TYPE, AiJobStatus.SUCCEEDED.name)
 
     /**
+     * Call once at app startup, before any transcription execution can start in this process.
+     * A scan during live execution could mark a running attempt as interrupted.
+     */
+    suspend fun recoverInterruptedJobs(now: Long): Int = db.withTransaction {
+        val interrupted = TranscriptionOutcome.Failure(TranscriptionError.ENGINE_UNAVAILABLE, retryable = true)
+        dao.jobsWithStatus(TYPE, AiJobStatus.PROCESSING.name).count { job ->
+            markFailed(job, interrupted, now)
+        }
+    }
+
+    /**
      * Reuses an active task or the latest failed task for automatic scheduling.
      * Retry a failed task through [retry] when its delay has elapsed. No background
      * timer runs here. A user-requested new attempt chain would need a separate entry point.
@@ -66,8 +77,7 @@ internal class TranscriptionRepository(private val db: RecordingDb) {
         attempt: TranscriptionAttempt, outcome: TranscriptionOutcome.Failure, now: Long
     ): Boolean = db.withTransaction {
         val job = processing(attempt) ?: return@withTransaction false
-        val availableAt = AiJobRules.retryAvailableAt(now, job.attemptCount, job.maxAttempts, outcome.retryable)
-        transition(job, AiJobStatus.FAILED, now, availableAt, outcome)
+        markFailed(job, outcome, now)
     }
 
     suspend fun retry(jobId: Long, now: Long): Boolean = db.withTransaction {
@@ -88,6 +98,11 @@ internal class TranscriptionRepository(private val db: RecordingDb) {
 
     private suspend fun processing(attempt: TranscriptionAttempt) = job(attempt.jobId)?.takeIf {
         it.status == AiJobStatus.PROCESSING.name && it.attemptCount == attempt.number
+    }
+
+    private suspend fun markFailed(job: AiJobEntity, outcome: TranscriptionOutcome.Failure, now: Long): Boolean {
+        val availableAt = AiJobRules.retryAvailableAt(now, job.attemptCount, job.maxAttempts, outcome.retryable)
+        return transition(job, AiJobStatus.FAILED, now, availableAt, outcome)
     }
 
     private suspend fun transition(

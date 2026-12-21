@@ -10,6 +10,11 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.*
 
@@ -119,15 +124,25 @@ class RecorderApp : Application(), RecordingServiceBridge {
         .addMigrations(MIGRATION_1_2, MIGRATION_2_3).build() }
     val dao by lazy { db.recordings() }
     val library by lazy { db.library() }
-    internal val transcription by lazy { TranscriptionRepository(db) }
+    internal val transcriptionExecutions = TranscriptionExecutions()
+    private val transcriptionStartup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        .async(start = CoroutineStart.LAZY) {
+            TranscriptionRepository(db).also { it.recoverInterruptedJobs(System.currentTimeMillis()) }
+        }
     val playbackPositions = PlaybackPositions()
-    private val lifecycle by lazy { RecordingLifecycle(filesDir, dao, library, playbackPositions) }
+    private val lifecycle by lazy {
+        RecordingLifecycle(filesDir, dao, library, playbackPositions, transcriptionExecutions)
+    }
     override val session get() = lifecycle.session
 
     override fun onCreate() {
         super.onCreate()
+        transcriptionStartup.start()
         scan()
     }
+
+    // Future executors must wait for recovery before accessing the repository.
+    internal suspend fun transcriptionRepository() = transcriptionStartup.await()
 
     override fun scan() = lifecycle.scan()
     override fun finalizeFile(file: File, done: () -> Unit) = lifecycle.finalizeFile(file, done)

@@ -19,7 +19,8 @@ internal class RecordingLifecycle(
     private val filesDir: File,
     private val dao: Recordings,
     private val library: LibraryDao,
-    private val playbackPositions: PlaybackPositions
+    private val playbackPositions: PlaybackPositions,
+    private val transcriptionExecutions: TranscriptionExecutions
 ) {
     val session = MutableStateFlow(Session(Stage.Starting))
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -33,6 +34,7 @@ internal class RecordingLifecycle(
         if (current.file?.name == item.fileName &&
             current.stage in listOf(Stage.Recording, Stage.Paused, Stage.Finalizing)) return@withLock DELETE_FAILED
         deleteRecording(filesDir, item, dao::byName, library::remove) {
+            transcriptionExecutions.cancelRecording(item.id)
             playbackPositions.remove(item)
             session.update { it.afterSavedDeletion(item) }
         }

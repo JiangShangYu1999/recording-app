@@ -93,6 +93,9 @@ internal interface TranscriptionDao {
     @Query("SELECT * FROM AiJobEntity WHERE id = :id")
     suspend fun job(id: Long): AiJobEntity?
 
+    @Query("SELECT * FROM AiJobEntity WHERE type = :type AND status = :status")
+    suspend fun jobsWithStatus(type: String, status: String): List<AiJobEntity>
+
     @Query("""
         SELECT id FROM AiJobEntity WHERE recordingId = :recordingId AND type = :type AND status IN (:statuses)
         ORDER BY id DESC LIMIT 1

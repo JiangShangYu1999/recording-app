@@ -4,26 +4,36 @@ import android.database.sqlite.SQLiteException
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class TranscriptionRepositoryTest {
+    @get:Rule
+    val files = TemporaryFolder(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir)
     private lateinit var db: RecordingDb
     private lateinit var repository: TranscriptionRepository
-    private val recording = RecordingEntity(
-        id = 1001, title = "测试录音", fileName = "1001.m4a", path = "/test/1001.m4a",
-        mime = "audio/mp4", durationMs = 100, bytes = 10, createdAt = 1, updatedAt = 1,
-        status = "Saved", source = "测试"
-    )
+    private lateinit var recording: RecordingEntity
     private val success = TranscriptionOutcome.Success(listOf(
         TranscriptionSegmentDraft(1, 10, 20, "第二句"),
         TranscriptionSegmentDraft(0, 0, 10, "第一句")
@@ -35,11 +45,184 @@ class TranscriptionRepositoryTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         db = Room.inMemoryDatabaseBuilder(context, RecordingDb::class.java).build()
         repository = TranscriptionRepository(db)
+        val audio = files.newFile("1001.m4a").apply { writeText("test audio") }
+        recording = RecordingEntity(
+            id = 1001, title = "测试录音", fileName = audio.name, path = audio.path,
+            mime = "audio/mp4", durationMs = 100, bytes = audio.length(), createdAt = 1, updatedAt = 1,
+            status = "Saved", source = "测试"
+        )
         runBlocking { db.recordings().insert(recording) }
     }
 
     @After
     fun tearDown() = db.close()
+
+    @Test fun restartedRepositoryRecoversInterruptedAttempt() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val path = files.root.resolve("recovery.db").path
+        db.close()
+        db = Room.databaseBuilder(context, RecordingDb::class.java, path).build()
+        db.recordings().insert(recording)
+        repository = TranscriptionRepository(db)
+        val first = start()
+        db.close()
+        db = Room.databaseBuilder(context, RecordingDb::class.java, path).build()
+        val restarted = TranscriptionRepository(db)
+        assertEquals(1, restarted.recoverInterruptedJobs(3))
+        val recovered = requireNotNull(restarted.watchLatest(recording.id).first())
+        assertEquals(AiJobStatus.FAILED.name, recovered.status)
+        assertEquals(1, recovered.attemptCount)
+        assertEquals(2L, recovered.startedAt)
+        assertEquals(3L, recovered.finishedAt)
+        assertEquals("ENGINE_UNAVAILABLE", recovered.errorCode)
+        assertEquals(TranscriptionError.ENGINE_UNAVAILABLE.displayMessage, recovered.errorMessage)
+        assertEquals(30_003L, recovered.availableAt)
+        assertFalse(restarted.complete(first, success, 4))
+        assertFalse(restarted.fail(first, failure, 4))
+        assertEquals(0, rowCount("TranscriptSegmentEntity"))
+        assertEquals(0, restarted.recoverInterruptedJobs(5))
+        assertEquals(recovered, restarted.watchLatest(recording.id).first())
+
+        assertFalse(restarted.retry(first.jobId, 30_002))
+        assertTrue(restarted.retry(first.jobId, 30_003))
+        val second = requireNotNull(restarted.start(first.jobId, 30_003))
+        assertEquals(2, second.number)
+        assertFalse(restarted.complete(first, success, 30_004))
+        assertEquals(1, restarted.recoverInterruptedJobs(30_004))
+        assertEquals(90_004L, db.transcription().job(second.jobId)?.availableAt)
+        assertTrue(restarted.retry(second.jobId, 90_004))
+        assertEquals(3, requireNotNull(restarted.start(second.jobId, 90_004)).number)
+
+        assertEquals(1, restarted.recoverInterruptedJobs(90_005))
+        val exhausted = requireNotNull(restarted.watchLatest(recording.id).first())
+        assertEquals(AiJobStatus.FAILED.name, exhausted.status)
+        assertEquals(3, exhausted.attemptCount)
+        assertNull(exhausted.availableAt)
+        assertFalse(restarted.retry(exhausted.id, 190_000))
+        assertEquals(exhausted.id, restarted.enqueue(recording.id, 190_000))
+        assertEquals(1, rowCount("AiJobEntity"))
+    }
+
+    @Test fun recoveryLeavesOtherStatusesAndTaskTypesUntouched() = runBlocking {
+        val interrupted = start()
+        val dao = db.transcription()
+        val untouched = AiJobStatus.entries.filter { it != AiJobStatus.PROCESSING }.map { status ->
+            AiJobEntity(recordingId = recording.id, type = "TRANSCRIPTION", status = status.name,
+                createdAt = 1, updatedAt = 1)
+        } + AiJobEntity(recordingId = recording.id, type = "ANOTHER_TYPE",
+            status = AiJobStatus.PROCESSING.name, attemptCount = 1, createdAt = 1, updatedAt = 1)
+        val inserted = untouched.map { it.copy(id = dao.insertJob(it)) }
+
+        assertEquals(1, repository.recoverInterruptedJobs(3))
+        assertEquals(AiJobStatus.FAILED.name, dao.job(interrupted.jobId)?.status)
+        assertEquals(inserted, inserted.map { dao.job(it.id) })
+    }
+
+    @Test fun deletingRecordingCancelsActiveExecution() = runBlocking {
+        assertTrue(repository.complete(start(), success, 3))
+        val executions = TranscriptionExecutions()
+        val positions = PlaybackPositions()
+        val position = positions.forRecording(recording)
+        val lifecycle = RecordingLifecycle(files.root, db.recordings(), db.library(), positions, executions)
+        val started = CompletableDeferred<TranscriptionAttempt>()
+        val listed = CompletableDeferred<Unit>()
+        val refreshed = async {
+            db.recordings().watch().onEach { if (recording in it) listed.complete(Unit) }.first { it.isEmpty() }
+        }
+        val worker = launch {
+            executions.track(recording.id) {
+                val attempt = start(4)
+                started.complete(attempt)
+                try {
+                    awaitCancellation()
+                } finally {
+                    withContext(NonCancellable) {
+                        assertNull(db.recordings().byName(recording.fileName))
+                        assertNull(db.transcription().job(attempt.jobId))
+                    }
+                }
+            }
+        }
+        try {
+            val attempt = withTimeout(10_000) {
+                listed.await()
+                started.await()
+            }
+            assertNull(lifecycle.deleteSavedRecording(recording))
+            assertFalse(File(recording.path).exists())
+            withTimeout(10_000) {
+                worker.join()
+                refreshed.await()
+            }
+            assertTrue(worker.isCancelled)
+            assertNotSame(position, positions.forRecording(recording))
+            assertEquals(0, rowCount("AiJobEntity"))
+            assertEquals(0, rowCount("TranscriptSegmentEntity"))
+            assertFalse(repository.complete(attempt, success, 6))
+            assertFalse(repository.fail(attempt, failure, 6))
+            // Even a worker registering after the cancellation cannot claim the deleted task.
+            assertNull(executions.track(recording.id) { repository.start(attempt.jobId, 7) })
+        } finally {
+            worker.cancelAndJoin()
+            refreshed.cancelAndJoin()
+        }
+    }
+
+    @Test fun zeroRowDeleteAndDatabaseFailureLeaveExecutionActive() = runBlocking {
+        val attempt = start()
+        val executions = TranscriptionExecutions()
+        val positions = PlaybackPositions()
+        val position = positions.forRecording(recording)
+        val lifecycle = RecordingLifecycle(files.root, db.recordings(), db.library(), positions, executions)
+        val worker = launch(start = CoroutineStart.UNDISPATCHED) {
+            executions.track(recording.id) { awaitCancellation() }
+        }
+        try {
+            val sql = db.openHelper.writableDatabase
+            for (outcome in listOf("IGNORE", "ABORT, 'test row deletion failure'")) {
+                sql.execSQL("""
+                    CREATE TRIGGER reject_recording_delete BEFORE DELETE ON RecordingEntity
+                    BEGIN SELECT RAISE($outcome); END
+                """.trimIndent())
+                assertEquals("录音文件已移除，记录删除失败，请重试。",
+                    lifecycle.deleteSavedRecording(recording))
+                assertFalse(File(recording.path).exists())
+                assertEquals(recording, db.recordings().byName(recording.fileName))
+                assertEquals(AiJobStatus.PROCESSING.name, db.transcription().job(attempt.jobId)?.status)
+                assertTrue(worker.isActive)
+                assertSame(position, positions.forRecording(recording))
+                sql.execSQL("DROP TRIGGER reject_recording_delete")
+            }
+        } finally {
+            worker.cancelAndJoin()
+        }
+    }
+
+    @Test fun finishedExecutionUnregistersAndCancellationIsScopedToTheRecording() = runBlocking {
+        val executions = TranscriptionExecutions()
+        assertEquals(42, executions.track(recording.id) { 42 })
+        assertEquals(0, executions.cancelRecording(recording.id))
+
+        val otherId = recording.id + 1
+        val other = launch(start = CoroutineStart.UNDISPATCHED) {
+            executions.track(otherId) { awaitCancellation() }
+        }
+        val current = launch(start = CoroutineStart.UNDISPATCHED) {
+            executions.track(recording.id) { awaitCancellation() }
+        }
+        try {
+            assertEquals(0, executions.cancelRecording(-1))
+            assertEquals(1, executions.cancelRecording(recording.id))
+            current.join()
+            assertTrue(current.isCancelled)
+            assertTrue(other.isActive)
+            assertEquals(0, executions.cancelRecording(recording.id))
+        } finally {
+            current.cancelAndJoin()
+            other.cancelAndJoin()
+        }
+        assertEquals(0, executions.cancelRecording(otherId))
+    }
 
     @Test fun concurrentEnqueueReusesQueuedWaitingAndProcessingJob() = runBlocking {
         val ids = coroutineScope {
