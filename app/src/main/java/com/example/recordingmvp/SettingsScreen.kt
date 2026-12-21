@@ -98,11 +98,10 @@ fun People(go: (String) -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Text("人物", Modifier.fillMaxWidth().semantics { heading() }, fontWeight = FontWeight.Bold, fontSize = 22.sp)
-        Text("按说话人整理录音", Modifier.fillMaxWidth().padding(top = 6.dp), fontSize = 13.sp, color = muted)
-        Spacer(Modifier.height(116.dp))
+        Spacer(Modifier.height(96.dp))
         Wave(92, ink)
         Text("还没有人物", Modifier.padding(top = 22.dp).semantics { heading() }, fontSize = 21.sp, fontWeight = FontWeight.Bold)
-        Text("生成文字稿后，可按说话人整理录音", Modifier.padding(vertical = 18.dp), color = muted, fontSize = 14.sp)
+        Spacer(Modifier.height(18.dp))
         Button({ go("录音") }, Modifier.widthIn(min = 176.dp).heightIn(min = 52.dp)) { Text("去录音") }
     }
 }

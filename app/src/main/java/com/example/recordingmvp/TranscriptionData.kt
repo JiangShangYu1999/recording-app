@@ -80,6 +80,11 @@ internal val MIGRATION_2_3 = object : Migration(2, 3) {
     }
 }
 
+private const val LATEST_JOB_QUERY = """
+    SELECT * FROM AiJobEntity WHERE recordingId = :recordingId AND type = :type
+    ORDER BY id DESC LIMIT 1
+"""
+
 @Dao
 internal interface TranscriptionDao {
     @Query("SELECT EXISTS(SELECT 1 FROM RecordingEntity WHERE id = :id)")
@@ -90,24 +95,24 @@ internal interface TranscriptionDao {
 
     @Query("""
         SELECT id FROM AiJobEntity WHERE recordingId = :recordingId AND type = :type AND status IN (:statuses)
-        ORDER BY createdAt DESC, id DESC LIMIT 1
+        ORDER BY id DESC LIMIT 1
     """)
     suspend fun activeJob(recordingId: Long, type: String, statuses: List<String>): Long?
 
     @Insert
     suspend fun insertJob(job: AiJobEntity): Long
 
-    @Query("""
-        SELECT * FROM AiJobEntity WHERE recordingId = :recordingId AND type = :type
-        ORDER BY createdAt DESC, id DESC LIMIT 1
-    """)
+    @Query(LATEST_JOB_QUERY)
+    suspend fun latestJob(recordingId: Long, type: String): AiJobEntity?
+
+    @Query(LATEST_JOB_QUERY)
     fun watchLatest(recordingId: Long, type: String): Flow<AiJobEntity?>
 
     @Query("""
         SELECT * FROM TranscriptSegmentEntity WHERE jobId = (
             SELECT id FROM AiJobEntity WHERE recordingId = :recordingId AND type = :type AND status = :status
-            ORDER BY createdAt DESC, id DESC LIMIT 1
-        ) ORDER BY sequence
+            ORDER BY id DESC LIMIT 1
+        ) ORDER BY sequence ASC
     """)
     fun watchSuccessfulSegments(recordingId: Long, type: String, status: String): Flow<List<TranscriptSegmentEntity>>
 

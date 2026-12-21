@@ -73,6 +73,24 @@ class TranscriptionRepositoryTest {
         assertEquals(2, repository.watchSuccessfulSegments(recording.id).first().size)
     }
 
+    @Test fun latestTaskAndLatestSuccessfulSegmentsFollowInsertionOrderAfterClockRollback() = runBlocking {
+        val first = start(100)
+        assertTrue(repository.complete(first, success, 102))
+        val second = start(10)
+        assertTrue(second.jobId > first.jobId)
+        assertEquals(second.jobId, repository.watchLatest(recording.id).first()?.id)
+        assertEquals(listOf(first.jobId, first.jobId),
+            repository.watchSuccessfulSegments(recording.id).first().map { it.jobId })
+
+        val laterSuccess = TranscriptionOutcome.Success(listOf(
+            TranscriptionSegmentDraft(1, 10, 20, "新第二句"),
+            TranscriptionSegmentDraft(0, 0, 10, "新第一句")
+        ))
+        assertTrue(repository.complete(second, laterSuccess, 12))
+        assertEquals(listOf("新第一句", "新第二句"),
+            repository.watchSuccessfulSegments(recording.id).first().map { it.text })
+    }
+
     @Test fun failedSegmentInsertRollsBackStatusAndAllSegments() = runBlocking {
         val attempt = start()
         db.openHelper.writableDatabase.execSQL("""
@@ -136,32 +154,52 @@ class TranscriptionRepositoryTest {
         assertEquals(TranscriptionError.ENGINE_UNAVAILABLE.displayMessage, failed.errorMessage)
         assertEquals(3L, failed.finishedAt)
         assertEquals(30_003L, failed.availableAt)
-        assertTrue(repository.retry(first.jobId, 4))
-        assertTrue(repository.waitForResource(first.jobId, 5))
-        assertTrue(repository.requeueWaiting(first.jobId, 6))
+        assertEquals(first.jobId, repository.enqueue(recording.id, 4))
+        assertEquals(1, rowCount("AiJobEntity"))
+        assertEquals(failed, db.transcription().job(first.jobId))
+        assertFalse(repository.retry(first.jobId, 30_002))
+        assertNull(repository.start(first.jobId, 30_002))
+        assertEquals(first.jobId, repository.enqueue(recording.id, 30_003))
+        assertEquals(failed, db.transcription().job(first.jobId))
+        assertTrue(repository.retry(first.jobId, 30_003))
+        assertTrue(repository.waitForResource(first.jobId, 30_003))
+        assertTrue(repository.requeueWaiting(first.jobId, 30_003))
         assertNull(repository.start(first.jobId, 30_002))
         val second = requireNotNull(repository.start(first.jobId, 30_003))
         assertEquals(2, second.number)
         assertFalse(repository.complete(first, success, 30_004))
         assertFalse(repository.fail(first, failure, 30_004))
         assertTrue(repository.fail(second, failure, 30_005))
-        assertTrue(repository.retry(first.jobId, 30_006))
+        assertFalse(repository.retry(first.jobId, 90_004))
+        assertTrue(repository.retry(first.jobId, 90_005))
         val third = requireNotNull(repository.start(first.jobId, 90_005))
         assertEquals(3, third.number)
         assertTrue(repository.fail(third, failure, 90_006))
         assertNull(db.transcription().job(first.jobId)?.availableAt)
         assertFalse(repository.retry(first.jobId, 190_000))
+        assertEquals(first.jobId, repository.enqueue(recording.id, 190_000))
+        assertEquals(1, rowCount("AiJobEntity"))
+        assertEquals(3, db.transcription().job(first.jobId)?.attemptCount)
+        assertEquals(AiJobStatus.FAILED.name, db.transcription().job(first.jobId)?.status)
     }
 
     @Test fun permanentFailureAndAnotherActiveJobBlockRetry() = runBlocking {
         val first = start()
         assertTrue(repository.fail(first, failure, 3))
-        val second = start(4)
-        assertFalse(repository.retry(first.jobId, 6))
-        assertTrue(repository.fail(second, failure.copy(retryable = false), 7))
+        // An older app could create an active job alongside a failed one.
+        val secondId = db.transcription().insertJob(AiJobEntity(
+            recordingId = recording.id, type = "TRANSCRIPTION", status = AiJobStatus.QUEUED.name,
+            createdAt = 4, updatedAt = 4
+        ))
+        val second = requireNotNull(repository.start(secondId, 5))
+        assertEquals(second.jobId, repository.enqueue(recording.id, 30_003))
+        assertFalse(repository.retry(first.jobId, 30_003))
+        assertTrue(repository.fail(second, failure.copy(retryable = false), 30_004))
         assertNull(db.transcription().job(second.jobId)?.availableAt)
-        assertFalse(repository.retry(second.jobId, 8))
-        assertTrue(repository.retry(first.jobId, 8))
+        assertFalse(repository.retry(second.jobId, 30_005))
+        assertEquals(second.jobId, repository.enqueue(recording.id, 30_005))
+        assertEquals(2, rowCount("AiJobEntity"))
+        assertTrue(repository.retry(first.jobId, 30_005))
     }
 
     private suspend fun start(now: Long = 1): TranscriptionAttempt {

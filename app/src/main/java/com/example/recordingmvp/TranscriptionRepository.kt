@@ -13,9 +13,16 @@ internal class TranscriptionRepository(private val db: RecordingDb) {
     fun watchSuccessfulSegments(recordingId: Long) =
         dao.watchSuccessfulSegments(recordingId, TYPE, AiJobStatus.SUCCEEDED.name)
 
-    // Checking and inserting in the same write transaction also serializes concurrent enqueues.
+    /**
+     * Reuses an active task or the latest failed task for automatic scheduling.
+     * Retry a failed task through [retry] when its delay has elapsed. No background
+     * timer runs here. A user-requested new attempt chain would need a separate entry point.
+     */
     suspend fun enqueue(recordingId: Long, now: Long): Long? = db.withTransaction {
+        // Keep the checks and insert in one transaction to serialize concurrent enqueues.
         dao.activeJob(recordingId, TYPE, activeStatuses)?.let { return@withTransaction it }
+        val latest = dao.latestJob(recordingId, TYPE)
+        if (latest?.status == AiJobStatus.FAILED.name) return@withTransaction latest.id
         if (!dao.recordingExists(recordingId)) return@withTransaction null
         dao.insertJob(AiJobEntity(
             recordingId = recordingId, type = TYPE, status = AiJobStatus.QUEUED.name,
@@ -64,10 +71,12 @@ internal class TranscriptionRepository(private val db: RecordingDb) {
     }
 
     suspend fun retry(jobId: Long, now: Long): Boolean = db.withTransaction {
-        val job = job(jobId)?.takeIf { it.status == AiJobStatus.FAILED.name && it.availableAt != null }
+        val job = job(jobId)?.takeIf { it.status == AiJobStatus.FAILED.name }
             ?: return@withTransaction false
+        val availableAt = job.availableAt ?: return@withTransaction false
+        if (now < availableAt) return@withTransaction false
         if (dao.activeJob(job.recordingId, TYPE, activeStatuses) != null) return@withTransaction false
-        transition(job, AiJobStatus.QUEUED, now, availableAt = job.availableAt)
+        transition(job, AiJobStatus.QUEUED, now, availableAt = availableAt)
     }
 
     suspend fun cancel(jobId: Long, now: Long): Boolean = db.withTransaction {

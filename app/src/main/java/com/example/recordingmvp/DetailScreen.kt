@@ -140,7 +140,6 @@ private fun Transcript(assistant: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Wave(44, muted)
             Text("转写还未生成", fontWeight = FontWeight.Bold, fontSize = 17.sp)
-            Text("完成录音后，可在这里生成文字稿", color = muted, fontSize = 13.sp)
         }
     }
 }
