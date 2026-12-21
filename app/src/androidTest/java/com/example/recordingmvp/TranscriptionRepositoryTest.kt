@@ -59,6 +59,53 @@ class TranscriptionRepositoryTest {
     @After
     fun tearDown() = db.close()
 
+    @Test fun explicitRetrySkipsBackoffWithoutOpeningAnotherActiveChain() = runBlocking {
+        val original = start()
+        assertTrue(repository.fail(original, failure, 3))
+        assertFalse(repository.retry(original.jobId, 4))
+        val requests = coroutineScope {
+            List(6) { async { repository.requestManual(recording.id, original.jobId, 4) } }.awaitAll()
+        }
+        assertEquals(setOf(original.jobId), requests.toSet())
+        assertEquals(1, rowCount("AiJobEntity"))
+        assertEquals(2, requireNotNull(repository.start(original.jobId, 4)).number)
+    }
+
+    @Test fun manualRequestExecutesOnlyTheSelectedRecording() = runBlocking {
+        val otherId = recording.id + 1
+        db.recordings().insert(recording.copy(id = otherId, fileName = "$otherId.m4a"))
+        val queued = requireNotNull(repository.enqueue(otherId, 1))
+        val coordinator = coordinator { request ->
+            assertEquals(recording.id, request.recordingId)
+            success
+        }
+        assertTrue(coordinator.runRequestedJob(recording.id, null))
+        assertEquals(AiJobStatus.SUCCEEDED.name, repository.watchLatest(recording.id).first()?.status)
+        assertEquals(AiJobStatus.QUEUED.name, db.transcription().job(queued)?.status)
+        assertFalse(coordinator.runRequestedJob(recording.id, null))
+    }
+
+    @Test fun manualRequestPersistsQueuedJobBeforeWaitingForEngine() = runBlocking {
+        val busyEngine = Mutex(locked = true)
+        val worker = async { coordinator(drain = busyEngine) { success }.runRequestedJob(recording.id, null) }
+        try {
+            val queued = withTimeout(10_000) { repository.watchLatest(recording.id).first { it != null } }
+            assertEquals(AiJobStatus.QUEUED.name, queued?.status)
+            assertFalse(worker.isCompleted)
+        } finally {
+            busyEngine.unlock()
+        }
+        assertTrue(withTimeout(10_000) { worker.await() })
+    }
+
+    @Test fun localTranscriberReportsMissingModelWithoutLoadingNativeCode() = runBlocking {
+        val transcriber = LocalSpeechTranscriber(files.root)
+        val outcome = transcriber.transcribe(TranscriptionRequest(
+            1, recording.id, recording.fileName, recording.path, recording.mime, recording.durationMs
+        ))
+        assertEquals(TranscriptionOutcome.Failure(TranscriptionError.ENGINE_UNAVAILABLE, retryable = true), outcome)
+    }
+
     @Test fun restartedRepositoryRecoversInterruptedAttempt() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val path = files.root.resolve("recovery.db").path

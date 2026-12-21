@@ -38,9 +38,9 @@ fun LibraryDao.observeDetail(id: Long) = detail(id).map { Detail(it) }
     }
 
 @Composable
-fun DetailScreen(id: Long, dao: LibraryDao, positions: PlaybackPositions,
+internal fun DetailScreen(id: Long, dao: LibraryDao, store: RecorderApp,
                  stage: Stage, more: (RecordingEntity) -> Unit,
-                 assistant: () -> Unit, fromSearch: Boolean, back: () -> Unit) {
+                 assistant: () -> Unit, openModelSettings: () -> Unit, fromSearch: Boolean, back: () -> Unit) {
     var attempt by remember { mutableIntStateOf(0) }
     val flow = remember(id, attempt) { dao.observeDetail(id) }
     val detail by flow.collectAsStateWithLifecycle(null)
@@ -59,7 +59,7 @@ fun DetailScreen(id: Long, dao: LibraryDao, positions: PlaybackPositions,
         return
     }
     val context = LocalContext.current.applicationContext
-    val player = remember(item.id, item.fileName) { LocalPlayback(context, positions.forRecording(item)) }
+    val player = remember(item.id, item.fileName) { LocalPlayback(context, store.playbackPositions.forRecording(item)) }
     val blocked = stage.blocksPlayback()
     LifecycleResumeEffect(player, blocked, attempt) {
         if (!blocked) player.prepare(item)
@@ -79,7 +79,14 @@ fun DetailScreen(id: Long, dao: LibraryDao, positions: PlaybackPositions,
                 Column(Modifier.heightIn(max = headerLimit).verticalScroll(rememberScrollState())) {
                     DetailHeader(item, fromSearch, back, more, blocked, state, player) { attempt++ }
                 }
-                Transcript(assistant)
+                Transcript(
+                    id, store, state, !blocked, Modifier.weight(1f), assistant, openModelSettings
+                ) { startMs ->
+                    if (!blocked && player.state.ready && startMs in 0 until player.state.duration) {
+                        player.seek(startMs)
+                        if (!player.state.playing) player.toggle()
+                    }
+                }
             }
         }
         HorizontalDivider(color = line)
@@ -121,25 +128,6 @@ private fun DetailHeader(item: RecordingEntity, fromSearch: Boolean, back: () ->
         state.ready -> ProgressWave(item.id, state, player::seek)
         else -> Box(Modifier.fillMaxWidth().height(120.dp).panel(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator()
-        }
-    }
-}
-
-@Composable
-private fun Transcript(assistant: () -> Unit) {
-    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-        Row(Modifier.padding(vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("转写", Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 18.sp)
-            Row(Modifier.panel(16).clickable(role = Role.Button, onClick = assistant)
-                .heightIn(min = 48.dp).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
-                Text(" AI 助手", fontSize = 14.sp)
-            }
-        }
-        Column(Modifier.fillMaxWidth().padding(top = 44.dp, bottom = 36.dp),
-            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Wave(44, muted)
-            Text("转写还未生成", fontWeight = FontWeight.Bold, fontSize = 17.sp)
         }
     }
 }

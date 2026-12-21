@@ -72,7 +72,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 fun detail(id: Long) = go("录音详情/$id")
-                val inDetail = current == "录音详情/{id}" || current == "AI 助手"
+                val inDetail = current in listOf("录音详情/{id}", "AI 助手", TRANSCRIPTION_MODEL_PAGE)
                 LaunchedEffect(openRecorder, session.stage, inDetail) {
                     if (openRecorder || (!inDetail && session.stage == Stage.RecoverableInterrupted)) {
                         drawer = false
@@ -88,8 +88,8 @@ class MainActivity : ComponentActivity() {
                             }
                             composable("人物") { People(::go) }
                             composable("个人资料") { ProfileScreen(profiles) { nav.popBackStack() } }
-                            listOf("设置", "帮助与反馈", "隐私政策", "用户协议", "关于我们").forEach { page ->
-                                composable(page) { SettingsPage(page, { nav.popBackStack() }, ::go) }
+                            listOf("设置", "帮助与反馈", "隐私政策", "用户协议", "关于我们", TRANSCRIPTION_MODEL_PAGE).forEach { page ->
+                                composable(page) { SettingsPage(page, { nav.popBackStack() }, ::go, model.store.localModel) }
                             }
                             composable("录音") {
                                 RecorderScreen(session, ::go) { id ->
@@ -99,7 +99,8 @@ class MainActivity : ComponentActivity() {
                             }
                             composable("录音详情/{id}", arguments = listOf(navArgument("id") { type = NavType.LongType })) { page ->
                                 DetailScreen(requireNotNull(page.arguments).getLong("id"), model.store.library,
-                                    model.store.playbackPositions, session.stage, ::open, { go("AI 助手") },
+                                    model.store, session.stage, ::open, { go("AI 助手") },
+                                    { go(TRANSCRIPTION_MODEL_PAGE) },
                                     nav.previousBackStackEntry?.destination?.route == "搜索") {
                                     if (nav.currentBackStackEntry == page) nav.popBackStack()
                                 }

@@ -42,8 +42,29 @@ internal class TranscriptionRepository(private val db: RecordingDb) {
         dao.activeJob(recordingId, TYPE, activeStatuses)?.let { return@withTransaction it }
         val latest = dao.latestJob(recordingId, TYPE)
         if (latest?.status == AiJobStatus.FAILED.name) return@withTransaction latest.id
-        if (!dao.recordingExists(recordingId)) return@withTransaction null
-        dao.insertJob(AiJobEntity(
+        insertQueued(recordingId, now)
+    }
+
+    /** Applies a tap to the task the user saw. Repeated taps cannot create another active attempt. */
+    suspend fun requestManual(recordingId: Long, expectedJobId: Long?, now: Long): Long? = db.withTransaction {
+        dao.activeJob(recordingId, TYPE, activeStatuses)?.let { active ->
+            val job = dao.job(active)
+            if (job?.status == AiJobStatus.WAITING_RESOURCE.name && job.id == expectedJobId) {
+                transition(job, AiJobStatus.QUEUED, now)
+            }
+            return@withTransaction active
+        }
+        val latest = dao.latestJob(recordingId, TYPE)
+        if (latest?.id != expectedJobId) return@withTransaction null
+        if (latest?.status == AiJobStatus.FAILED.name && latest.availableAt != null &&
+            transition(latest, AiJobStatus.QUEUED, now)) return@withTransaction latest.id
+        // A deliberate tap can start a new chain after cancellation or permanent failure.
+        insertQueued(recordingId, now)
+    }
+
+    private suspend fun insertQueued(recordingId: Long, now: Long): Long? {
+        if (!dao.recordingExists(recordingId)) return null
+        return dao.insertJob(AiJobEntity(
             recordingId = recordingId, type = TYPE, status = AiJobStatus.QUEUED.name,
             createdAt = now, updatedAt = now
         ))

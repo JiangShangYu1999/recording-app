@@ -27,7 +27,24 @@ android {
     kotlinOptions { jvmTarget = '17' }
 }
 ksp { arg("room.schemaLocation", "$projectDir/schemas") }
+
+def localSherpaAar = providers.gradleProperty('sherpaOnnxAar').orNull
+if (localSherpaAar != null) {
+    def officialAar = file(localSherpaAar)
+    def digest = java.security.MessageDigest.getInstance('SHA-256')
+    officialAar.withInputStream { input ->
+        byte[] buffer = new byte[65536]
+        for (int count = input.read(buffer); count != -1; count = input.read(buffer)) {
+            digest.update(buffer, 0, count)
+        }
+    }
+    if (digest.digest().encodeHex().toString() != '1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc') {
+        throw new GradleException('The local sherpa-onnx AAR does not match official v2.0.4.')
+    }
+}
 dependencies {
+    implementation(localSherpaAar != null ? files(localSherpaAar) : 'com.k2fsa:sherpa-onnx:2.0.4@aar')
+    implementation 'org.apache.commons:commons-compress:1.28.0'
     testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.room:room-testing:2.6.1'
     androidTestImplementation 'androidx.test.ext:junit:1.2.1'

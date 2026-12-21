@@ -127,8 +127,11 @@ class RecorderApp : Application(), RecordingServiceBridge {
     val library by lazy { db.library() }
     private val transcriptionExecutions = TranscriptionExecutions()
     private val transcriptionDrain = Mutex()
-    private val transcriptionStartup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        .async(start = CoroutineStart.LAZY) {
+    private val transcriptionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val localModel by lazy { LocalTranscriptionModel(filesDir, transcriptionScope) }
+    private val manualTranscription by lazy { transcriptionCoordinator(LocalSpeechTranscriber(localModel.directory)) }
+    private val submission = MutableStateFlow<Map<Long, Boolean>>(emptyMap())
+    private val transcriptionStartup = transcriptionScope.async(start = CoroutineStart.LAZY) {
             val startup = TranscriptionRepository.Startup(db)
             startup.recoverInterruptedJobs(System.currentTimeMillis())
             startup.repository
@@ -151,12 +154,51 @@ class RecorderApp : Application(), RecordingServiceBridge {
         ::transcriptionRepository, transcriptionExecutions, transcriptionDrain, filesDir, transcriber
     )
 
+    internal fun observeTranscript(recordingId: Long): Flow<TranscriptDetail> = flow {
+        val repository = transcriptionRepository()
+        emitAll(combine(
+            repository.watchLatest(recordingId),
+            repository.watchSuccessfulSegments(recordingId),
+            submission.map { it[recordingId] }.distinctUntilChanged()
+        ) { job, segments, submitting ->
+            TranscriptDetail(job, segments, submitting == true, submitting == false)
+        })
+    }.catch {
+        if (it is CancellationException) throw it
+        emit(TranscriptDetail(readFailed = true))
+    }
+
+    internal fun generateTranscript(recordingId: Long, expectedJobId: Long?) {
+        if (localModel.state.value != ModelState.Ready) return
+        do {
+            val current = submission.value
+            if (current[recordingId] == true) return
+        } while (!submission.compareAndSet(current, current + (recordingId to true)))
+        transcriptionScope.launch {
+            var failed = false
+            try {
+                manualTranscription.runRequestedJob(recordingId, expectedJobId)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                failed = true
+            } finally {
+                submission.update {
+                    if (failed) it + (recordingId to false) else it - recordingId
+                }
+            }
+        }
+    }
+
     override fun scan() = lifecycle.scan()
     override fun finalizeFile(file: File, done: () -> Unit) = lifecycle.finalizeFile(file, done)
     fun leaveSaved() = lifecycle.leaveSaved()
     fun discard(file: File) = lifecycle.discard(file)
     fun retry(file: File) = lifecycle.retry(file)
-    suspend fun deleteSavedRecording(item: RecordingEntity) = lifecycle.deleteSavedRecording(item)
+    suspend fun deleteSavedRecording(item: RecordingEntity): String? =
+        lifecycle.deleteSavedRecording(item).also { error ->
+            if (error == null) submission.update { it - item.id }
+        }
     suspend fun renameSavedRecording(item: RecordingEntity, title: String, now: Long) =
         lifecycle.renameSavedRecording(item, title, now)
 }

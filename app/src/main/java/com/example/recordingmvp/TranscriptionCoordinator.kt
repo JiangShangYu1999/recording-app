@@ -27,6 +27,17 @@ internal class TranscriptionCoordinator(
         }
     }
 
+    /** Explicit generation runs the selected recording without scheduling unrelated recordings. */
+    suspend fun runRequestedJob(recordingId: Long, expectedJobId: Long?): Boolean = withContext(Dispatchers.IO) {
+        val repository = repositoryAfterStartup()
+        val id = repository.requestManual(recordingId, expectedJobId, clock()) ?: return@withContext false
+        drain.withLock {
+            val job = repository.dueJobs(clock()).firstOrNull { it.id == id && it.status == AiJobStatus.QUEUED.name }
+                ?: return@withLock false
+            execute(repository, job)
+        }
+    }
+
     private suspend fun execute(repository: TranscriptionRepository, job: AiJobEntity): Boolean =
         executions.track(job.recordingId) {
             if (job.status == AiJobStatus.FAILED.name && !repository.retry(job.id, clock())) return@track false

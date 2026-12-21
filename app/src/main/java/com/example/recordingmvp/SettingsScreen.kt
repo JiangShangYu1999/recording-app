@@ -107,7 +107,7 @@ fun People(go: (String) -> Unit) {
 }
 
 @Composable
-fun SettingsPage(page: String, back: () -> Unit, go: (String) -> Unit) {
+internal fun SettingsPage(page: String, back: () -> Unit, go: (String) -> Unit, model: LocalTranscriptionModel) {
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
         PageTitle(page, null, back)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 20.dp)) {
@@ -125,6 +125,8 @@ fun SettingsPage(page: String, back: () -> Unit, go: (String) -> Unit) {
                         catch (_: android.content.ActivityNotFoundException) { context.startActivity(Intent(Settings.ACTION_SETTINGS)) }
                     }
                     HorizontalDivider(color = line)
+                    Option(Icons.Outlined.Settings, TRANSCRIPTION_MODEL_PAGE) { go(TRANSCRIPTION_MODEL_PAGE) }
+                    HorizontalDivider(color = line)
                     Option(Icons.Outlined.Email, "帮助与反馈") { go("帮助与反馈") }
                     HorizontalDivider(color = line)
                     Option(Icons.Outlined.Lock, "隐私政策") { go("隐私政策") }
@@ -133,6 +135,7 @@ fun SettingsPage(page: String, back: () -> Unit, go: (String) -> Unit) {
                     HorizontalDivider(color = line)
                     Option(Icons.Outlined.Info, "关于我们", "版本 ${version()}") { go("关于我们") }
                 }
+                TRANSCRIPTION_MODEL_PAGE -> LocalModelSettings(model)
                 "帮助与反馈" -> Feedback()
                 "关于我们" -> {
                     Text("我的录音", fontWeight = FontWeight.Bold, fontSize = 20.sp)
