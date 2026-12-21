@@ -89,7 +89,7 @@ internal suspend fun deleteRecording(
             check(item.sameRecording(current))
             check(removeSavedAudio(dir, current))
             error = DELETE_ROW_FAILED
-            // Future AI child rows must be removed in the same database transaction.
+            // Removing the recording row also cascades to its AI jobs and segments.
             check(remove(item.id, item.fileName) == 1)
         }
     } catch (cancel: CancellationException) {

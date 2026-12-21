@@ -29,16 +29,22 @@ class RecordingMigrationTest {
     @Test
     fun preservesRecordingWithNullError() = verifyMigration(null)
 
-    private fun verifyMigration(error: String?) {
+    @Test
+    fun migratesV2CustomTitleAndCreatesEmptyV3Tables() = verifyMigration(null, from = 2, to = 3)
+
+    @Test
+    fun migratesV1RecordingThroughV2ToV3() = verifyMigration("保存中断", from = 1, to = 3)
+
+    private fun verifyMigration(error: String?, from: Int = 1, to: Int = 2) {
         val legacy = RecordingEntity(
             id = 1001L, title = "迁移验证录音", fileName = "1001.m4a",
             path = "/test-fixtures/1001.m4a", mime = "audio/mp4", durationMs = 12345L,
             bytes = 98765L, createdAt = 1001L, updatedAt = 13346L,
             status = if (error == null) "Saved" else "Failed",
-            source = "系统默认设备", error = error
+            source = "系统默认设备", error = error, titleIsCustom = from == 2
         )
 
-        helper.createDatabase(databaseName, 1).use { db ->
+        helper.createDatabase(databaseName, from).use { db ->
             db.execSQL(
                 """
                 INSERT INTO RecordingEntity
@@ -51,9 +57,15 @@ class RecordingMigrationTest {
                     legacy.status, legacy.source, legacy.error
                 )
             )
+            if (legacy.titleIsCustom) db.execSQL("UPDATE RecordingEntity SET titleIsCustom = 1")
         }
 
-        helper.runMigrationsAndValidate(databaseName, 2, true, MIGRATION_1_2).use { db ->
+        val migrations = when {
+            from == 2 -> arrayOf(MIGRATION_2_3)
+            to == 3 -> arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+            else -> arrayOf(MIGRATION_1_2)
+        }
+        helper.runMigrationsAndValidate(databaseName, to, true, *migrations).use { db ->
             db.query("SELECT * FROM RecordingEntity").use { row ->
                 assertEquals(1, row.count)
                 row.moveToFirst()
@@ -71,7 +83,19 @@ class RecordingMigrationTest {
                 assertEquals(legacy.status, string("status"))
                 assertEquals(legacy.source, string("source"))
                 assertEquals(legacy.error, string("error"))
-                assertEquals(0L, long("titleIsCustom"))
+                assertEquals(if (legacy.titleIsCustom) 1L else 0L, long("titleIsCustom"))
+            }
+            db.query("PRAGMA user_version").use { row ->
+                row.moveToFirst()
+                assertEquals(to, row.getInt(0))
+            }
+            if (to == 3) {
+                for (table in listOf("AiJobEntity", "TranscriptSegmentEntity")) {
+                    db.query("SELECT COUNT(*) FROM $table").use { row ->
+                        row.moveToFirst()
+                        assertEquals(0, row.getInt(0))
+                    }
+                }
             }
         }
     }
