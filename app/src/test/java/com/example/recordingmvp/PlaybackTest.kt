@@ -105,7 +105,7 @@ class PlaybackTest {
         val dao = object : LibraryDao {
             override fun detail(id: Long): Flow<RecordingEntity?> = if (id == 1L)
                 flowOf(item, renamed, null) else flow { error("read failed") }
-            override fun search(pattern: String) = emptyFlow<List<RecordingEntity>>()
+            override fun search(pattern: String) = emptyFlow<List<SearchResult>>()
             override suspend fun remove(id: Long, name: String): Int = error("unexpected")
             override suspend fun rename(id: Long, name: String, title: String, now: Long): Int = error("unexpected")
         }
@@ -122,7 +122,7 @@ class PlaybackTest {
         val cancellation = CancellationException("detail collection cancelled")
         val dao = object : LibraryDao {
             override fun detail(id: Long): Flow<RecordingEntity?> = flow { throw cancellation }
-            override fun search(pattern: String) = emptyFlow<List<RecordingEntity>>()
+            override fun search(pattern: String) = emptyFlow<List<SearchResult>>()
             override suspend fun remove(id: Long, name: String): Int = error("unexpected")
             override suspend fun rename(id: Long, name: String, title: String, now: Long): Int = error("unexpected")
         }

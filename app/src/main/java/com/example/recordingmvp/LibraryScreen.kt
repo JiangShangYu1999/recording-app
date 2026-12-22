@@ -34,7 +34,8 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 
 @Composable
-fun RecordingRow(record: RecordingEntity, open: (RecordingEntity) -> Unit, detail: (Long) -> Unit, home: Boolean = false) {
+fun RecordingRow(record: RecordingEntity, open: (RecordingEntity) -> Unit, detail: (Long) -> Unit, home: Boolean = false,
+                 excerpt: String? = null) {
     val large = LocalDensity.current.fontScale >= 1.2
     val narrow = LocalConfiguration.current.screenWidthDp <= 340
     Row(Modifier.fillMaxWidth().clickable(role = Role.Button) { detail(record.id) }
@@ -43,6 +44,9 @@ fun RecordingRow(record: RecordingEntity, open: (RecordingEntity) -> Unit, detai
         Column(Modifier.padding(start = 12.dp).weight(1f)) {
             Text(record.title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, lineHeight = 24.sp,
                 maxLines = if (large || narrow) 2 else 1, overflow = TextOverflow.Ellipsis)
+            if (excerpt != null) {
+                Text(excerpt, fontSize = 14.sp, lineHeight = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
             val time = if (home) "" else "  ·  " + date(record.createdAt, "M月d日 HH:mm")
             Text(clock(record.durationMs) + time, color = muted, fontSize = 12.sp, lineHeight = 19.sp)
         }
@@ -97,7 +101,7 @@ fun LibraryScreen(records: List<RecordingEntity>, back: () -> Unit, go: (String)
         Row(Modifier.fillMaxWidth().panel(16).clickable(role = Role.Button) { go("搜索") }
             .heightIn(min = 48.dp).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.Search, null, tint = muted)
-            Text("搜索录音标题", Modifier.padding(start = 10.dp), color = muted, fontSize = 14.sp)
+            Text("搜索标题或转写内容", Modifier.padding(start = 10.dp), color = muted, fontSize = 14.sp)
         }
         if (records.isEmpty()) ListMessage("还没有录音", "完成第一段录音后，会按日期显示在这里", "开始第一段录音") { go("录音") }
         else LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -112,10 +116,10 @@ fun LibraryScreen(records: List<RecordingEntity>, back: () -> Unit, go: (String)
     }
 }
 
-private data class Matches(val rows: List<RecordingEntity> = emptyList(), val error: Boolean = false)
+private data class Matches(val rows: List<SearchResult> = emptyList(), val error: Boolean = false)
 
 @Composable
-fun SearchScreen(dao: LibraryDao, back: () -> Unit, open: (RecordingEntity) -> Unit, detail: (Long) -> Unit) {
+fun SearchScreen(dao: LibraryDao, back: () -> Unit, open: (RecordingEntity) -> Unit, detail: (Long, SearchHit?) -> Unit) {
     var field by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     val query = field.text
     var attempt by remember { mutableIntStateOf(0) }
@@ -127,7 +131,7 @@ fun SearchScreen(dao: LibraryDao, back: () -> Unit, open: (RecordingEntity) -> U
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
         PageTitle("搜索", null) { keyboard?.hide(); back() }
         OutlinedTextField(field, { field = it }, Modifier.fillMaxWidth().focusRequester(focus), singleLine = true,
-            shape = RoundedCornerShape(16.dp), placeholder = { Text("搜索录音标题", fontSize = 14.sp) },
+            shape = RoundedCornerShape(16.dp), placeholder = { Text("搜索标题或转写内容", fontSize = 14.sp) },
             leadingIcon = { Icon(Icons.Outlined.Search, null) },
             trailingIcon = if (query.isEmpty()) null else {
                 { IconButton(::clear) { Icon(Icons.Outlined.Close, "清除搜索") } }
@@ -137,7 +141,7 @@ fun SearchScreen(dao: LibraryDao, back: () -> Unit, open: (RecordingEntity) -> U
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }))
         if (query.isBlank()) {
-            ListMessage("输入相关关键词", "按录音标题查找")
+            ListMessage("输入相关关键词", "按录音标题或已生成的文字稿查找")
         } else key(query.trim(), attempt) {
             val flow = remember { dao.search(searchPattern(query)).map { Matches(it) }.catch {
                 if (it is CancellationException) throw it
@@ -157,8 +161,15 @@ fun SearchScreen(dao: LibraryDao, back: () -> Unit, open: (RecordingEntity) -> U
                     item(key = "count") {
                         Text("${matches.rows.size} 条相关录音", Modifier.padding(top = 20.dp), fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     }
-                    items(matches.rows, key = { it.id }) { record ->
-                        RecordingRow(record, { keyboard?.hide(); open(it) }, { keyboard?.hide(); detail(it) })
+                    items(matches.rows, key = { it.record.id }) { result ->
+                        val hit = result.hit
+                        val excerpt = remember(hit, query) {
+                            hit?.let { clock(it.startMs) + "  " + searchExcerpt(it.text, query) }
+                        }
+                        RecordingRow(result.record, { keyboard?.hide(); open(it) }, {
+                            keyboard?.hide()
+                            detail(it, hit)
+                        }, excerpt = excerpt)
                     }
                 }
             }

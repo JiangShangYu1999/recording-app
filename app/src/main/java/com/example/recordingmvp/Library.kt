@@ -15,13 +15,36 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 
+data class SearchHit(val segmentId: Long, val startMs: Long, val text: String)
+data class SearchResult(@Embedded val record: RecordingEntity, @Embedded val hit: SearchHit?)
+
+internal fun searchExcerpt(text: String, query: String): String {
+    val match = text.indexOf(query.trim(), ignoreCase = true)
+    val start = (match - 6).coerceAtLeast(0)
+    return (if (start > 0) "…" else "") + text.drop(start).replace('\n', ' ')
+}
+
 @Dao
 interface LibraryDao {
     @Query("SELECT * FROM RecordingEntity WHERE id=:id")
     fun detail(id: Long): Flow<RecordingEntity?>
 
-    @Query("SELECT * FROM RecordingEntity WHERE title LIKE :pattern ESCAPE '!' ORDER BY createdAt DESC")
-    fun search(pattern: String): Flow<List<RecordingEntity>>
+    @Query("""
+        SELECT r.*, s.id AS segmentId, s.startMs, s.text
+        FROM RecordingEntity r
+        LEFT JOIN TranscriptSegmentEntity s ON s.id = (
+            SELECT candidate.id FROM TranscriptSegmentEntity candidate
+            WHERE candidate.jobId = (
+                SELECT id FROM AiJobEntity
+                WHERE recordingId = r.id AND type = 'TRANSCRIPTION' AND status = 'SUCCEEDED'
+                ORDER BY id DESC LIMIT 1
+            ) AND candidate.text LIKE :pattern ESCAPE '!'
+            ORDER BY candidate.startMs, candidate.sequence LIMIT 1
+        )
+        WHERE s.id IS NOT NULL OR r.title LIKE :pattern ESCAPE '!'
+        ORDER BY r.createdAt DESC, r.id DESC
+    """)
+    fun search(pattern: String): Flow<List<SearchResult>>
 
     @Query("UPDATE RecordingEntity SET title=:title, titleIsCustom=1, updatedAt=:now WHERE id=:id AND fileName=:name")
     suspend fun rename(id: Long, name: String, title: String, now: Long): Int

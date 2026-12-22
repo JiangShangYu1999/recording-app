@@ -40,7 +40,8 @@ fun LibraryDao.observeDetail(id: Long) = detail(id).map { Detail(it) }
 @Composable
 internal fun DetailScreen(id: Long, dao: LibraryDao, store: RecorderApp,
                  stage: Stage, more: (RecordingEntity) -> Unit,
-                 assistant: () -> Unit, openModelSettings: () -> Unit, fromSearch: Boolean, back: () -> Unit) {
+                 assistant: () -> Unit, openModelSettings: () -> Unit, fromSearch: Boolean,
+                 searchTarget: SearchTarget?, back: () -> Unit) {
     var attempt by remember { mutableIntStateOf(0) }
     val flow = remember(id, attempt) { dao.observeDetail(id) }
     val detail by flow.collectAsStateWithLifecycle(null)
@@ -80,7 +81,7 @@ internal fun DetailScreen(id: Long, dao: LibraryDao, store: RecorderApp,
                     DetailHeader(item, fromSearch, back, more, blocked, state, player) { attempt++ }
                 }
                 Transcript(
-                    id, store, state, !blocked, Modifier.weight(1f), assistant, openModelSettings
+                    id, store, state, !blocked, Modifier.weight(1f), assistant, openModelSettings, searchTarget
                 ) { startMs ->
                     if (!blocked && player.state.ready && startMs in 0 until player.state.duration) {
                         player.seek(startMs)

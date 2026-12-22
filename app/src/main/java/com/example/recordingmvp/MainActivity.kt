@@ -34,6 +34,11 @@ import androidx.navigation.NavType
 import androidx.navigation.navArgument
 import kotlinx.coroutines.flow.update
 
+private const val DETAIL_ROUTE = "录音详情/{id}?segmentId={segmentId}&startMs={startMs}"
+
+internal fun detailRoute(id: Long, hit: SearchHit? = null): String =
+    "录音详情/$id" + (hit?.let { "?segmentId=${it.segmentId}&startMs=${it.startMs}" } ?: "")
+
 class MainActivity : ComponentActivity() {
     private val model by viewModels<RecorderViewModel>()
     private val profiles by viewModels<ProfileModel>()
@@ -71,8 +76,8 @@ class MainActivity : ComponentActivity() {
                         launchSingleTop = true
                     }
                 }
-                fun detail(id: Long) = go("录音详情/$id")
-                val inDetail = current in listOf("录音详情/{id}", "AI 助手", TRANSCRIPTION_MODEL_PAGE)
+                fun detail(id: Long) = go(detailRoute(id))
+                val inDetail = current in listOf(DETAIL_ROUTE, "AI 助手", TRANSCRIPTION_MODEL_PAGE)
                 LaunchedEffect(openRecorder, session.stage, inDetail) {
                     if (openRecorder || (!inDetail && session.stage == Stage.RecoverableInterrupted)) {
                         drawer = false
@@ -94,19 +99,31 @@ class MainActivity : ComponentActivity() {
                             composable("录音") {
                                 RecorderScreen(session, ::go) { id ->
                                     model.store.leaveSaved()
-                                    nav.navigate("录音详情/$id") { popUpTo("录音") { inclusive = true } }
+                                    nav.navigate(detailRoute(id)) { popUpTo("录音") { inclusive = true } }
                                 }
                             }
-                            composable("录音详情/{id}", arguments = listOf(navArgument("id") { type = NavType.LongType })) { page ->
-                                DetailScreen(requireNotNull(page.arguments).getLong("id"), model.store.library,
+                            composable(DETAIL_ROUTE, arguments = listOf(
+                                navArgument("id") { type = NavType.LongType },
+                                navArgument("segmentId") { type = NavType.LongType; defaultValue = -1L },
+                                navArgument("startMs") { type = NavType.LongType; defaultValue = -1L }
+                            )) { page ->
+                                val args = requireNotNull(page.arguments)
+                                val fromSearch = nav.previousBackStackEntry?.destination?.route == "搜索"
+                                val target = if (fromSearch && args.getLong("startMs") >= 0)
+                                    SearchTarget(args.getLong("segmentId"), args.getLong("startMs")) else null
+                                DetailScreen(args.getLong("id"), model.store.library,
                                     model.store, session.stage, ::open, { go("AI 助手") },
                                     { go(TRANSCRIPTION_MODEL_PAGE) },
-                                    nav.previousBackStackEntry?.destination?.route == "搜索") {
+                                    fromSearch, target) {
                                     if (nav.currentBackStackEntry == page) nav.popBackStack()
                                 }
                             }
                             composable("全部录音") { LibraryScreen(items, { nav.popBackStack() }, ::go, ::open, ::detail) }
-                            composable("搜索") { SearchScreen(model.store.library, { nav.popBackStack() }, ::open, ::detail) }
+                            composable("搜索") {
+                                SearchScreen(model.store.library, { nav.popBackStack() }, ::open) { id, hit ->
+                                    go(detailRoute(id, hit))
+                                }
+                            }
                             composable("AI 助手") {
                                 Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.Center) {

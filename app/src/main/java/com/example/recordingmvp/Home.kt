@@ -96,7 +96,7 @@ fun Home(items: List<RecordingEntity>, session: Session, go: (String) -> Unit, o
                 .clickable(role = Role.Button) { go("搜索") }.heightIn(min = 48.dp).padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Search, null, tint = muted)
-                Text("搜索录音标题", Modifier.padding(start = 10.dp), fontSize = 14.sp, color = muted)
+                Text("搜索标题或转写内容", Modifier.padding(start = 10.dp), fontSize = 14.sp, color = muted)
             }
         }
         if (session.stage !in listOf(Stage.Idle, Stage.RequestingPermission, Stage.Starting)) item {

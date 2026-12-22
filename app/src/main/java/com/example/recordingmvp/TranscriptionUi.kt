@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
@@ -64,16 +66,35 @@ internal data class TranscriptDetail(
     val readFailed: Boolean = false
 )
 
+internal data class SearchTarget(val segmentId: Long, val startMs: Long) {
+    fun resolve(segments: List<TranscriptSegmentEntity>, duration: Long): Long? {
+        val time = segments.find { it.id == segmentId }?.startMs ?: startMs
+        return time.takeIf { it in 0 until duration }
+    }
+}
+
 @Composable
 internal fun Transcript(
     id: Long, store: RecorderApp, playback: Playback, playbackAllowed: Boolean, modifier: Modifier,
-    assistant: () -> Unit, openModelSettings: () -> Unit, playAt: (Long) -> Unit
+    assistant: () -> Unit, openModelSettings: () -> Unit, searchTarget: SearchTarget?, playAt: (Long) -> Unit
 ) {
     var refresh by remember(id) { mutableIntStateOf(0) }
     val flow = remember(id, refresh) { store.observeTranscript(id) }
     val observed by flow.collectAsStateWithLifecycle(null)
     val model by store.localModel.state.collectAsStateWithLifecycle()
     val detail = observed
+    val listState = rememberLazyListState()
+    var consumed by rememberSaveable(id) { mutableStateOf(false) }
+    LaunchedEffect(searchTarget, detail?.segments, detail?.readFailed, playbackAllowed, playback.ready) {
+        if (consumed || searchTarget == null || detail == null || detail.readFailed ||
+            !playbackAllowed || !playback.ready) return@LaunchedEffect
+        consumed = true
+        val time = searchTarget.resolve(detail.segments, playback.duration) ?: return@LaunchedEffect
+        playAt(time)
+        val index = detail.segments.indexOfLast { time in it.startMs until it.endMs }
+        // The transcript action occupies the first lazy item even when it has no content.
+        if (index >= 0) listState.scrollToItem(index + 1)
+    }
     val current = detail?.segments?.lastOrNull { playback.position in it.startMs until it.endMs }?.id
     Column(modifier.fillMaxWidth()) {
         Row(Modifier.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -84,7 +105,7 @@ internal fun Transcript(
                 Text(" AI 助手", fontSize = 14.sp)
             }
         }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp),
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState, verticalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(bottom = 12.dp)) {
             item {
                 TranscriptAction(detail, model, openModelSettings, { refresh++ }) {

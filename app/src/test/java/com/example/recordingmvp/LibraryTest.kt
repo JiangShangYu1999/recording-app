@@ -11,6 +11,17 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class LibraryTest {
+    @Test fun onlyBodyHitsRequestPlaybackAndValidTimesSurviveReplacement() {
+        assertEquals("录音详情/42", detailRoute(42))
+        assertEquals("录音详情/42?segmentId=7&startMs=500", detailRoute(42, SearchHit(7, 500, "原文")))
+        val segments = listOf(TranscriptSegmentEntity(8, 2, 0, 400, 800, "新稿", 1))
+        assertEquals(500L, SearchTarget(7, 500).resolve(segments, 900))
+        assertEquals(400L, SearchTarget(8, 500).resolve(segments, 900))
+        assertNull(SearchTarget(7, -1).resolve(segments, 900))
+        assertNull(SearchTarget(7, 900).resolve(segments, 900))
+        assertTrue(searchExcerpt("前".repeat(200) + "关键信息", "关键").startsWith("…"))
+    }
+
     @get:Rule val temp = TemporaryFolder()
     private fun clip(file: File) = RecordingEntity(123, "旧标题", file.name, file.path, "audio/mp4",
         5000, 12, 123, 456, "Saved", "系统默认设备")
@@ -74,7 +85,7 @@ class LibraryTest {
         var row = original
         val dao = object : LibraryDao {
             override fun detail(id: Long) = emptyFlow<RecordingEntity?>()
-            override fun search(pattern: String) = emptyFlow<List<RecordingEntity>>()
+            override fun search(pattern: String) = emptyFlow<List<SearchResult>>()
             override suspend fun remove(id: Long, name: String): Int = error("unexpected delete")
             override suspend fun rename(id: Long, name: String, title: String, now: Long): Int {
                 if (id != row.id || name != row.fileName) return 0

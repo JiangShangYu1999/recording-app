@@ -508,6 +508,37 @@ class TranscriptionRepositoryTest {
         assertNull(repository.enqueue(recording.id + 1, 5))
     }
 
+    @Test fun searchMatchesTitleAndEarliestVisibleSegmentOnly() = runBlocking {
+        suspend fun search(term: String) = db.library().search(searchPattern(term)).first()
+        val title = search("测试").single()
+        assertEquals(recording, title.record)
+        assertNull(title.hit)
+        val first = start()
+        val draft = TranscriptionOutcome.Success(listOf(
+            TranscriptionSegmentDraft(0, 10, 20, "测试第一句"),
+            TranscriptionSegmentDraft(1, 30, 40, "测试第二句%_!")
+        ))
+        assertTrue(repository.complete(first, draft, 3))
+        val hit = requireNotNull(search("测试").single().hit)
+        assertEquals(10L, hit.startMs)
+        assertEquals("测试第一句", hit.text)
+        for (term in listOf("%", "_", "!", "第二句")) {
+            assertEquals(30L, search(term).single().hit?.startMs)
+        }
+        val next = start(5)
+        db.transcription().insertSegments(listOf(
+            TranscriptSegmentEntity(jobId = next.jobId, sequence = 0, startMs = 0,
+                endMs = 10, text = "草稿", createdAt = 6)
+        ))
+        assertTrue(search("草稿").isEmpty())
+        assertTrue(repository.fail(next, failure, 7))
+        assertTrue(search("草稿").isEmpty())
+        assertEquals(hit, search("第一句").single().hit)
+        assertEquals(1, db.library().remove(recording.id, recording.fileName))
+        assertTrue(search("测试").isEmpty())
+        assertEquals(0, rowCount("TranscriptSegmentEntity"))
+    }
+
     @Test fun successPublishesOrderedSegmentsAlongsideFinishedTask() = runBlocking {
         val attempt = start()
         assertTrue(repository.complete(attempt, success, 3))
@@ -539,6 +570,7 @@ class TranscriptionRepositoryTest {
             TranscriptionSegmentDraft(0, 0, 10, "新第一句")
         ))
         assertTrue(repository.complete(second, laterSuccess, 12))
+        assertEquals("新第一句", db.library().search(searchPattern("第一句")).first().single().hit?.text)
         assertEquals(listOf("新第一句", "新第二句"),
             repository.watchSuccessfulSegments(recording.id).first().map { it.text })
     }
