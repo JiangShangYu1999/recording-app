@@ -23,33 +23,38 @@ internal class TranscriptionCoordinator(
     suspend fun runDueJobsOnce(): Int = withContext(Dispatchers.IO) {
         drain.withLock {
             val repository = repositoryAfterStartup()
-            repository.dueJobs(clock()).count { job -> execute(repository, job) }
+            repository.dueJobs(clock()).count { job -> execute(repository, job) != null }
         }
     }
 
-    /** Explicit generation runs the selected recording without scheduling unrelated recordings. */
-    suspend fun runRequestedJob(recordingId: Long, expectedJobId: Long?): Boolean = withContext(Dispatchers.IO) {
+    /** True only for newly committed, usable text from this explicit request. */
+    suspend fun runRequestedJob(
+        recordingId: Long, expectedJobId: Long?, language: SpeechLanguage = SpeechLanguage.Chinese
+    ): Boolean = withContext(Dispatchers.IO) {
         val repository = repositoryAfterStartup()
         val id = repository.requestManual(recordingId, expectedJobId, clock()) ?: return@withContext false
         drain.withLock {
             val job = repository.dueJobs(clock()).firstOrNull { it.id == id && it.status == AiJobStatus.QUEUED.name }
                 ?: return@withLock false
-            execute(repository, job)
+            val outcome = execute(repository, job, language)
+            outcome is TranscriptionOutcome.Success && outcome.segments.any { it.text.hasSpeechText() }
         }
     }
 
-    private suspend fun execute(repository: TranscriptionRepository, job: AiJobEntity): Boolean =
+    private suspend fun execute(
+        repository: TranscriptionRepository, job: AiJobEntity, language: SpeechLanguage = SpeechLanguage.Chinese
+    ): TranscriptionOutcome? =
         executions.track(job.recordingId) {
-            if (job.status == AiJobStatus.FAILED.name && !repository.retry(job.id, clock())) return@track false
+            if (job.status == AiJobStatus.FAILED.name && !repository.retry(job.id, clock())) return@track null
             // Keep the claim and receipt of its token together if the caller cancels.
-            val attempt = withContext(NonCancellable) { repository.start(job.id, clock()) } ?: return@track false
+            val attempt = withContext(NonCancellable) { repository.start(job.id, clock()) } ?: return@track null
             try {
                 ensureActive()
                 val recording = repository.recording(job.recordingId)
                 val outcome = if (recording == null || !readableAudio(recording)) {
                     TranscriptionOutcome.Failure(TranscriptionError.AUDIO_UNAVAILABLE, retryable = false)
                 } else {
-                    transcribe(job.id, recording)
+                    transcribe(job.id, recording, language)
                 }
                 ensureActive()
                 publish(repository, attempt, outcome)
@@ -77,9 +82,9 @@ internal class TranscriptionCoordinator(
         }
     }
 
-    private suspend fun transcribe(jobId: Long, recording: RecordingEntity): TranscriptionOutcome = try {
+    private suspend fun transcribe(jobId: Long, recording: RecordingEntity, language: SpeechLanguage): TranscriptionOutcome = try {
         transcriber.transcribe(TranscriptionRequest(
-            jobId, recording.id, recording.fileName, recording.path, recording.mime, recording.durationMs
+            jobId, recording.id, recording.fileName, recording.path, recording.mime, recording.durationMs, language
         ))
     } catch (cancel: CancellationException) {
         throw cancel
@@ -89,18 +94,17 @@ internal class TranscriptionCoordinator(
 
     private suspend fun publish(
         repository: TranscriptionRepository, attempt: TranscriptionAttempt, outcome: TranscriptionOutcome
-    ): Boolean = when (outcome) {
-        is TranscriptionOutcome.Failure -> repository.fail(attempt, outcome, clock())
-        is TranscriptionOutcome.Success -> try {
-            repository.complete(attempt, outcome, clock())
-        } catch (_: IllegalArgumentException) {
-            repository.fail(attempt, TranscriptionOutcome.Failure(
-                TranscriptionError.TRANSCRIPTION_FAILED, retryable = false
-            ), clock())
-        } catch (_: SQLiteException) {
-            repository.fail(attempt, TranscriptionOutcome.Failure(
-                TranscriptionError.TRANSCRIPTION_FAILED, retryable = true
-            ), clock())
+    ): TranscriptionOutcome? {
+        val failure = when (outcome) {
+            is TranscriptionOutcome.Failure -> outcome
+            is TranscriptionOutcome.Success -> try {
+                return outcome.takeIf { repository.complete(attempt, outcome, clock()) }
+            } catch (_: IllegalArgumentException) {
+                TranscriptionOutcome.Failure(TranscriptionError.TRANSCRIPTION_FAILED, retryable = false)
+            } catch (_: SQLiteException) {
+                TranscriptionOutcome.Failure(TranscriptionError.TRANSCRIPTION_FAILED, retryable = true)
+            }
         }
+        return failure.takeIf { repository.fail(attempt, failure, clock()) }
     }
 }

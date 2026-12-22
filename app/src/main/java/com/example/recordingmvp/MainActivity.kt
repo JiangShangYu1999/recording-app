@@ -78,6 +78,12 @@ class MainActivity : ComponentActivity() {
                         launchSingleTop = true
                     }
                 }
+                fun newRecording(source: NavBackStackEntry) {
+                    if (nav.currentBackStackEntry !== source) return
+                    val before = model.store.session.value
+                    go("录音")
+                    nav.currentBackStackEntry?.let { quickStart.request(it, before) }
+                }
                 fun detail(id: Long) = go(detailRoute(id))
                 val inDetail = current in listOf(DETAIL_ROUTE, "AI 助手", TRANSCRIPTION_MODEL_PAGE, SPEAKER_MODEL_PAGE)
                 LaunchedEffect(openRecorder, session.stage, inDetail) {
@@ -90,10 +96,10 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize(), color = paper, contentColor = ink) {
                     Column(Modifier.safeDrawingPadding().imePadding()) {
                         NavHost(nav, "首页", Modifier.weight(1f)) {
-                            composable("首页") {
-                                Home(items, session, ::go, ::open, ::detail, profiles, avatarFocus) { drawer = true }
+                            composable("首页") { page ->
+                                Home(items, session, ::go, ::open, ::detail, profiles, avatarFocus, { newRecording(page) }) { drawer = true }
                             }
-                            composable("人物") { People(::go) }
+                            composable("人物") { page -> People { newRecording(page) } }
                             composable("个人资料") { ProfileScreen(profiles) { nav.popBackStack() } }
                             listOf("设置", "帮助与反馈", "隐私政策", "用户协议", "关于我们", TRANSCRIPTION_MODEL_PAGE, SPEAKER_MODEL_PAGE).forEach { page ->
                                 composable(page) { SettingsPage(page, { nav.popBackStack() }, ::go, model.store) }
@@ -122,7 +128,9 @@ class MainActivity : ComponentActivity() {
                                     if (nav.currentBackStackEntry == page) nav.popBackStack()
                                 }
                             }
-                            composable("全部录音") { LibraryScreen(items, { nav.popBackStack() }, ::go, ::open, ::detail) }
+                            composable("全部录音") { page ->
+                                LibraryScreen(items, { nav.popBackStack() }, ::go, { newRecording(page) }, ::open, ::detail)
+                            }
                             composable("搜索") {
                                 SearchScreen(model.store.library, { nav.popBackStack() }, ::open) { id, hit ->
                                     go(detailRoute(id, hit))
@@ -147,10 +155,8 @@ class MainActivity : ComponentActivity() {
                         ManagementDialogs(model, items)
                         if (current == "首页" || current == "人物")
                             Navigation(current, session.stage == Stage.Recording) { route ->
-                                if (nav.currentBackStackEntry !== entry) return@Navigation
-                                val before = model.store.session.value
-                                go(route)
-                                if (route == "录音") nav.currentBackStackEntry?.let { quickStart.request(it, before) }
+                                val source = entry ?: return@Navigation
+                                if (route == "录音") newRecording(source) else if (nav.currentBackStackEntry === source) go(route)
                             }
                     }
                 }

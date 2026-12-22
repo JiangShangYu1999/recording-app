@@ -90,7 +90,7 @@ private fun ListMessage(title: String, hint: String, action: String? = null, mod
 }
 
 @Composable
-fun LibraryScreen(records: List<RecordingEntity>, back: () -> Unit, go: (String) -> Unit, open: (RecordingEntity) -> Unit, detail: (Long) -> Unit) {
+fun LibraryScreen(records: List<RecordingEntity>, back: () -> Unit, go: (String) -> Unit, newRecording: () -> Unit, open: (RecordingEntity) -> Unit, detail: (Long) -> Unit) {
     var today by remember { mutableStateOf(LocalDate.now()) }
     LaunchedEffect(Unit) { while (true) { delay(30000); today = LocalDate.now() } }
     // Room already orders the records by descending creation time.
@@ -103,7 +103,7 @@ fun LibraryScreen(records: List<RecordingEntity>, back: () -> Unit, go: (String)
             Icon(Icons.Outlined.Search, null, tint = muted)
             Text("搜索标题或转写内容", Modifier.padding(start = 10.dp), color = muted, fontSize = 14.sp)
         }
-        if (records.isEmpty()) ListMessage("还没有录音", "完成第一段录音后，会按日期显示在这里", "开始第一段录音") { go("录音") }
+        if (records.isEmpty()) ListMessage("还没有录音", "完成第一段录音后，会按日期显示在这里", "开始第一段录音") { newRecording() }
         else LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
             groups.forEach { (group, rows) ->
                 item(key = group) {

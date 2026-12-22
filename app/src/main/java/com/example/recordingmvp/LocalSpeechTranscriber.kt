@@ -31,7 +31,7 @@ internal class LocalSpeechTranscriber(private val modelDirectory: File) : Speech
             OfflineRecognizer(config = OfflineRecognizerConfig(
                 modelConfig = OfflineModelConfig(
                     senseVoice = OfflineSenseVoiceModelConfig(
-                        model = File(modelDirectory, "model.int8.onnx").path, language = "auto"
+                        model = File(modelDirectory, "model.int8.onnx").path, language = request.language.code
                     ),
                     tokens = File(modelDirectory, "tokens.txt").path,
                     numThreads = 2
@@ -57,7 +57,7 @@ internal class LocalSpeechTranscriber(private val modelDirectory: File) : Speech
                 } finally {
                     stream.release()
                 }
-                if (text.isNotEmpty()) segments.add(TranscriptionSegmentDraft(segments.size, startMs, endMs, text))
+                segments.appendSpeech(startMs, endMs, text)
             }
             TranscriptionOutcome.Success(segments)
         } catch (cancel: CancellationException) {

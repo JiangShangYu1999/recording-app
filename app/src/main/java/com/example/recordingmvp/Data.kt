@@ -177,16 +177,23 @@ class RecorderApp : Application(), RecordingServiceBridge {
         emit(TranscriptDetail(readFailed = true))
     }
 
+    private val speechPreferences by lazy { getSharedPreferences("transcription", MODE_PRIVATE) }
+    internal var speechLanguage: SpeechLanguage
+        get() = SpeechLanguage.fromCode(speechPreferences.getString("language", null))
+        set(value) { speechPreferences.edit().putString("language", value.code).apply() }
+
     internal fun generateTranscript(recordingId: Long, expectedJobId: Long?) {
         if (localModel.state.value != ModelState.Ready) return
         do {
             val current = submission.value
             if (current[recordingId] == true) return
         } while (!submission.compareAndSet(current, current + (recordingId to true)))
+        val language = speechLanguage
         transcriptionScope.launch {
             var failed = false
             try {
-                manualTranscription.runRequestedJob(recordingId, expectedJobId)
+                if (manualTranscription.runRequestedJob(recordingId, expectedJobId, language) &&
+                    speakerModel.state.value == ModelState.Ready) speakers.start(recordingId)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {

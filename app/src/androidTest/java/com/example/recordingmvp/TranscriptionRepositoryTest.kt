@@ -85,6 +85,31 @@ class TranscriptionRepositoryTest {
         assertFalse(coordinator.runRequestedJob(recording.id, null))
     }
 
+    @Test fun onlyCommittedSpeechEnablesSeparationAndRetryUsesChosenLanguage() = runBlocking {
+        val first = coordinator { request ->
+            assertEquals("zh", request.language.code)
+            failure
+        }
+        assertFalse(first.runRequestedJob(recording.id, null))
+        val failed = requireNotNull(repository.watchLatest(recording.id).first())
+        assertEquals(AiJobStatus.FAILED.name, failed.status)
+        val retry = coordinator { request ->
+            assertEquals("auto", request.language.code)
+            success
+        }
+        assertTrue(retry.runRequestedJob(recording.id, failed.id, SpeechLanguage.Auto))
+    }
+
+    @Test fun emptyOrRejectedTranscriptNeverEnablesSeparation() = runBlocking {
+        val empty = coordinator { TranscriptionOutcome.Success(emptyList()) }
+        assertFalse(empty.runRequestedJob(recording.id, null))
+        val job = requireNotNull(repository.watchLatest(recording.id).first())
+        assertEquals(AiJobStatus.SUCCEEDED.name, job.status)
+        val invalid = coordinator { TranscriptionOutcome.Success(listOf(TranscriptionSegmentDraft(1, 0, 1, "字"))) }
+        assertFalse(invalid.runRequestedJob(recording.id, job.id))
+        assertEquals(AiJobStatus.FAILED.name, repository.watchLatest(recording.id).first()?.status)
+    }
+
     @Test fun manualRequestPersistsQueuedJobBeforeWaitingForEngine() = runBlocking {
         val busyEngine = Mutex(locked = true)
         val worker = async { coordinator(drain = busyEngine) { success }.runRequestedJob(recording.id, null) }

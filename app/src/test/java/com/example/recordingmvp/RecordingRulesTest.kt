@@ -38,6 +38,18 @@ class RecordingRulesTest {
         }
     }
 
+    @Test fun quickStartRequiresSamePageInstanceAndDropsSupersededRequests() {
+        val request = QuickStart<String>()
+        val page = String(charArrayOf('a'))
+        request.request(page, Session())
+        assertFalse(request.consume(String(charArrayOf('a')), Session()))
+        assertTrue(request.consume(page, Session()))
+        request.request(page, Session())
+        request.request("next", Session(lowSpace = true))
+        assertFalse(request.consume(page, Session()))
+        assertFalse(request.consume("next", Session()))
+    }
+
     @Test fun quickStartBoundToOneVisitAndConsumedOnce() {
         val request = QuickStart<String>()
         assertFalse(request.consume("notification", Session()))

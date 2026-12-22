@@ -5,6 +5,8 @@ import java.io.File
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
+internal class InsufficientSpeech : IllegalStateException()
+
 internal suspend fun separate(directory: File, audio: File, id: Long, durationMs: Long): List<SpeakerTurn> {
     check(hasSpeakerFiles(directory))
     // The native API consumes one full waveform. Leave room for JNI and the playback UI.
@@ -18,7 +20,7 @@ internal suspend fun separate(directory: File, audio: File, id: Long, durationMs
         samples.copyInto(waveform, (start * 16).toInt())
         audible = true
     }
-    check(audible)
+    if (!audible) throw InsufficientSpeech()
     val context = currentCoroutineContext()
     context.ensureActive()
     val engine = OfflineSpeakerDiarization(config = OfflineSpeakerDiarizationConfig(
@@ -43,7 +45,7 @@ internal suspend fun separate(directory: File, audio: File, id: Long, durationMs
             val who = if (segment.speaker >= 0 && (single || segment.confidence >= .25f) && end - start >= 250)
                 ids.getOrPut(segment.speaker) { ids.size + 1 } else 0
             SpeakerTurn(id, start, end, if (who <= 3) who else 0)
-        }.also { check(it.isNotEmpty()) }
+        }.also { if (it.isEmpty()) throw InsufficientSpeech() }
     } finally {
         engine.release()
     }

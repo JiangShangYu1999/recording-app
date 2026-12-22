@@ -47,7 +47,7 @@ internal class SpeakerTasks(
                             throw cancel
                         } catch (error: Throwable) {
                             if (error !is Exception && error !is LinkageError) throw error
-                            finish(job, AiJobStatus.FAILED, "无法区分说话人，请检查语音是否清晰或录音是否过长")
+                            finish(job, AiJobStatus.FAILED, speakerFailure(item.durationMs, error))
                         }
                     }
                 }
@@ -69,7 +69,7 @@ internal class SpeakerTasks(
         task.start()
     }
 
-    // One attempt per explicit tap. Never enqueue a background rerun or overwrite a completed track.
+    // One attempt per request. Never enqueue a background rerun or overwrite a completed track.
     internal suspend fun claim(id: Long): Long? = db.withTransaction {
         if (!dao.hasTranscript(id)) return@withTransaction null
         val latest = jobs.latestJob(id, SPEAKER_TYPE)
@@ -89,6 +89,12 @@ internal class SpeakerTasks(
         dao.insert(turns)
         true
     }
+}
+
+internal fun speakerFailure(durationMs: Long, error: Throwable): String = when {
+    error is InsufficientSpeech || (durationMs in 1..3000 && error !is LinkageError) ->
+        "录音较短或有效人声不足，暂时无法区分说话人。请尝试录制更长的对话。"
+    else -> "暂时无法区分说话人，请稍后重试。"
 }
 
 internal data class SpeakerDetail(

@@ -69,7 +69,7 @@ fun Navigation(route: String, active: Boolean, go: (String) -> Unit) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun Home(items: List<RecordingEntity>, session: Session, go: (String) -> Unit, open: (RecordingEntity) -> Unit, detail: (Long) -> Unit,
-         profiles: ProfileModel, avatarFocus: FocusRequester, showDrawer: () -> Unit) {
+         profiles: ProfileModel, avatarFocus: FocusRequester, newRecording: () -> Unit, showDrawer: () -> Unit) {
     val profile by profiles.saved.collectAsStateWithLifecycle()
     val large = LocalDensity.current.fontScale >= 1.2
     val narrow = LocalConfiguration.current.screenWidthDp <= 340
@@ -131,7 +131,13 @@ fun Home(items: List<RecordingEntity>, session: Session, go: (String) -> Unit, o
                 Text(if (stats.count == 0) "今天还没有录音记录" else "今天共录制 ${durationText(duration)}",
                     fontSize = 13.sp)
             }
-            Row(Modifier.fillMaxWidth().padding(top = 26.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.padding(top = 18.dp).fillMaxWidth().panel().clickable(role = Role.Button) { go("AI 助手") }
+                .heightIn(min = if (large) 72.dp else 64.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("✦", fontSize = 22.sp)
+                Text("AI 助手", Modifier.weight(1f).padding(start = 14.dp), fontWeight = FontWeight.Bold)
+                Text("›", fontSize = 24.sp, color = muted)
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("最近录音", Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 22.sp)
                 TextButton({ go("全部录音") }) {
                     Text("全部 ${items.size} 段", color = muted, fontSize = 12.sp)
@@ -144,20 +150,12 @@ fun Home(items: List<RecordingEntity>, session: Session, go: (String) -> Unit, o
                 Wave(94, ink)
                 Text("还没有录音", Modifier.padding(top = 16.dp), fontWeight = FontWeight.Bold, fontSize = 20.sp)
                 Text("你的第一段录音会显示在这里", Modifier.padding(vertical = 10.dp), color = muted, fontSize = 13.sp)
-                Button({ go("录音") }, Modifier.widthIn(min = 190.dp).heightIn(min = 48.dp),
+                Button({ if (session.file == null) newRecording() else go("录音") }, Modifier.widthIn(min = 190.dp).heightIn(min = 48.dp),
                     colors = ButtonDefaults.buttonColors(soft, ink)) { Text(if (session.file == null) "开始第一段录音" else "返回录音页") }
             }
         }
         items(items.take(5), key = { it.id }) { record ->
             RecordingRow(record, open, detail, home = true)
-        }
-        item {
-            Row(Modifier.padding(top = 18.dp).fillMaxWidth().panel().clickable(role = Role.Button) { go("AI 助手") }
-                .heightIn(min = if (large) 72.dp else 64.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("✦", fontSize = 22.sp)
-                Text("AI 助手", Modifier.weight(1f).padding(start = 14.dp), fontWeight = FontWeight.Bold)
-                Text("›", fontSize = 24.sp, color = muted)
-            }
         }
     }
 }

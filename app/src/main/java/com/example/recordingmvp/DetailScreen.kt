@@ -74,8 +74,8 @@ internal fun DetailScreen(id: Long, dao: LibraryDao, store: RecorderApp,
         }
     }
     Column(Modifier.fillMaxSize()) {
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp)) {
-            val headerLimit = maxOf(maxHeight - 116.dp, maxHeight * .6f)
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp)) {
+            val headerLimit = maxHeight * .55f
             Column {
                 Column(Modifier.heightIn(max = headerLimit).verticalScroll(rememberScrollState())) {
                     DetailHeader(item, fromSearch, back, more, blocked, state, player) { attempt++ }
@@ -101,7 +101,7 @@ internal fun DetailScreen(id: Long, dao: LibraryDao, store: RecorderApp,
 private fun DetailHeader(item: RecordingEntity, fromSearch: Boolean, back: () -> Unit,
                          more: (RecordingEntity) -> Unit, blocked: Boolean, state: Playback,
                          player: LocalPlayback, retry: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
         IconButton(back) {
             Box(Modifier.size(40.dp).panel(14), contentAlignment = Alignment.Center) {
                 Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, if (fromSearch) "返回搜索结果" else "返回")
@@ -119,7 +119,7 @@ private fun DetailHeader(item: RecordingEntity, fromSearch: Boolean, back: () ->
             }
         }
     }
-    Spacer(Modifier.height(12.dp))
+    Spacer(Modifier.height(6.dp))
     when {
         blocked -> Text("录音结束后可播放", Modifier.fillMaxWidth().panel().padding(20.dp))
         state.error != null -> Column(Modifier.fillMaxWidth().panel().padding(16.dp)) {
@@ -127,7 +127,7 @@ private fun DetailHeader(item: RecordingEntity, fromSearch: Boolean, back: () ->
             TextButton(retry) { Text("重试") }
         }
         state.ready -> ProgressWave(item.id, state, player::seek)
-        else -> Box(Modifier.fillMaxWidth().height(120.dp).panel(), contentAlignment = Alignment.Center) {
+        else -> Box(Modifier.fillMaxWidth().height(80.dp).panel(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator()
         }
     }
@@ -139,8 +139,8 @@ private fun ProgressWave(id: Long, state: Playback, seek: (Long) -> Unit) {
     var preview by remember { mutableStateOf<Long?>(null) }
     val position = preview ?: state.position
     val fraction = position.toFloat() / state.duration
-    Column(Modifier.fillMaxWidth().panel().padding(16.dp)) {
-        Canvas(Modifier.fillMaxWidth().height(58.dp).semantics {
+    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 12.dp, vertical = 6.dp)) {
+        Canvas(Modifier.fillMaxWidth().height(48.dp).semantics {
             contentDescription = "播放进度，当前 ${clock(position)}，总时长 ${clock(state.duration)}"
             progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
             setProgress { seek((it * state.duration).toLong()); true }
@@ -176,7 +176,7 @@ private fun ProgressWave(id: Long, state: Playback, seek: (Long) -> Unit) {
             }
             drawCircle(ink, padding, Offset(thumb, center.y))
         }
-        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(clock(position), fontFamily = FontFamily.Monospace, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             Text(clock(state.duration), fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = muted)
         }
@@ -186,24 +186,15 @@ private fun ProgressWave(id: Long, state: Playback, seek: (Long) -> Unit) {
 
 @Composable
 private fun Controls(title: String, state: Playback, enabled: Boolean, preparing: Boolean, player: LocalPlayback) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).padding(end = 6.dp)) {
-                Text("静音跳过", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                Text("暂时还不能自动跳过无声片段", fontSize = 12.sp, lineHeight = 18.sp, color = muted)
-            }
-            Switch(false, null, enabled = false, modifier = Modifier.semantics { contentDescription = "静音跳过" },
-                colors = SwitchDefaults.colors(disabledUncheckedTrackColor = soft,
-                    disabledUncheckedBorderColor = line, disabledUncheckedThumbColor = Color.White))
-        }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
         if (preparing) {
             Text("正在准备音频…", Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp)
                 .semantics { liveRegion = LiveRegionMode.Polite }, fontSize = 13.sp, color = muted)
         }
-        Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.SpaceEvenly,
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically) {
             StepButton("快退", state.step, enabled) { player.seek(state.position - state.step) }
-            IconButton(player::toggle, Modifier.size(68.dp).background(if (enabled) ink else muted, CircleShape),
+            IconButton(player::toggle, Modifier.size(58.dp).background(if (enabled) ink else muted, CircleShape),
                 enabled = enabled) {
                 if (state.playing) Row(Modifier.semantics { contentDescription = "暂停播放" },
                     horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -218,7 +209,7 @@ private fun Controls(title: String, state: Playback, enabled: Boolean, preparing
 @Composable
 private fun StepButton(label: String, step: Long, enabled: Boolean, click: () -> Unit) {
     val seconds = "${step / 1000}秒"
-    Column(Modifier.width(76.dp).heightIn(min = 64.dp).panel(20)
+    Column(Modifier.width(68.dp).heightIn(min = 56.dp).panel(20)
         .clickable(enabled = enabled, role = Role.Button, onClick = click)
         .semantics { contentDescription = "$label $seconds" },
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {

@@ -4,13 +4,28 @@ internal fun interface SpeechTranscriber {
     suspend fun transcribe(request: TranscriptionRequest): TranscriptionOutcome
 }
 
+internal enum class SpeechLanguage(val code: String, val label: String) {
+    Chinese("zh", "中文"), Auto("auto", "多语言自动");
+
+    companion object {
+        fun fromCode(code: String?) = entries.firstOrNull { it.code == code } ?: Chinese
+    }
+}
+
+internal fun String.hasSpeechText() = codePoints().anyMatch { Character.isLetterOrDigit(it) }
+
+internal fun MutableList<TranscriptionSegmentDraft>.appendSpeech(start: Long, end: Long, text: String) {
+    if (text.hasSpeechText()) add(TranscriptionSegmentDraft(size, start, end, text))
+}
+
 internal data class TranscriptionRequest(
     val jobId: Long,
     val recordingId: Long,
     val fileName: String,
     val path: String,
     val mime: String,
-    val durationMs: Long
+    val durationMs: Long,
+    val language: SpeechLanguage = SpeechLanguage.Chinese
 )
 
 internal data class TranscriptionSegmentDraft(

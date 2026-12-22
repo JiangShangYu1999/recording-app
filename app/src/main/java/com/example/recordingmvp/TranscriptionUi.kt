@@ -105,7 +105,7 @@ internal fun Transcript(
     }
     val current = detail?.segments?.lastOrNull { playback.position in it.startMs until it.endMs }?.id
     Column(modifier.fillMaxWidth()) {
-        Row(Modifier.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("转写", Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Row(Modifier.panel(16).clickable(role = Role.Button, onClick = assistant)
                 .heightIn(min = 48.dp).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -113,10 +113,14 @@ internal fun Transcript(
                 Text(" AI 助手", fontSize = 14.sp)
             }
         }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState, verticalArrangement = Arrangement.spacedBy(8.dp),
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState, verticalArrangement = Arrangement.spacedBy(6.dp),
             contentPadding = PaddingValues(bottom = 12.dp)) {
             item {
                 Column {
+                    if (detail != null && !detail.readFailed && detail.segments.isEmpty() &&
+                        !detail.submitting && detail.job?.status != AiJobStatus.PROCESSING.name) {
+                        LanguageSelector(store)
+                    }
                     TranscriptAction(detail, model, { openModelSettings(TRANSCRIPTION_MODEL_PAGE) }, { refresh++ }) {
                         store.generateTranscript(id, detail?.job?.id)
                     }
@@ -133,7 +137,7 @@ internal fun Transcript(
                     if (segment.id == current && playback.ready) Modifier.background(lime.copy(alpha = .55f), shape)
                     else Modifier.panel(14)
                 ).clickable(enabled = seekable, role = Role.Button) { playAt(segment.startMs) }
-                    .heightIn(min = 48.dp).padding(12.dp)) {
+                    .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(clock(segment.startMs), fontSize = 12.sp, color = muted)
                         if (speakers.turns.isNotEmpty()) {
@@ -147,6 +151,28 @@ internal fun Transcript(
                     }
                     Text(segment.text, fontSize = 15.sp)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LanguageSelector(store: RecorderApp) {
+    var language by remember { mutableStateOf(store.speechLanguage) }
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton({ expanded = true }, Modifier.heightIn(min = 48.dp)) {
+            Text("识别语言：${language.label} ▾")
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            SpeechLanguage.entries.forEach { option ->
+                DropdownMenuItem(text = {
+                    Text(if (option == SpeechLanguage.Chinese) "中文（默认）" else option.label)
+                }, onClick = {
+                    store.speechLanguage = option
+                    language = option
+                    expanded = false
+                })
             }
         }
     }

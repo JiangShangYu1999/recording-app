@@ -94,7 +94,7 @@ fun MyDrawer(model: ProfileModel, close: () -> Unit, go: (String) -> Unit) {
 }
 
 @Composable
-fun People(go: (String) -> Unit) {
+fun People(newRecording: () -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Text("人物", Modifier.fillMaxWidth().semantics { heading() }, fontWeight = FontWeight.Bold, fontSize = 22.sp)
@@ -102,7 +102,7 @@ fun People(go: (String) -> Unit) {
         Wave(92, ink)
         Text("还没有人物", Modifier.padding(top = 22.dp).semantics { heading() }, fontSize = 21.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(18.dp))
-        Button({ go("录音") }, Modifier.widthIn(min = 176.dp).heightIn(min = 52.dp)) { Text("去录音") }
+        Button(newRecording, Modifier.widthIn(min = 176.dp).heightIn(min = 52.dp)) { Text("去录音") }
     }
 }
 
