@@ -40,7 +40,7 @@ fun LibraryDao.observeDetail(id: Long) = detail(id).map { Detail(it) }
 @Composable
 internal fun DetailScreen(id: Long, dao: LibraryDao, store: RecorderApp,
                  stage: Stage, more: (RecordingEntity) -> Unit,
-                 assistant: () -> Unit, openModelSettings: () -> Unit, fromSearch: Boolean,
+                 assistant: () -> Unit, openModelSettings: (String) -> Unit, fromSearch: Boolean,
                  searchTarget: SearchTarget?, back: () -> Unit) {
     var attempt by remember { mutableIntStateOf(0) }
     val flow = remember(id, attempt) { dao.observeDetail(id) }

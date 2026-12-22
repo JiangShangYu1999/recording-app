@@ -35,6 +35,32 @@ class RecordingMigrationTest {
     @Test
     fun migratesV1RecordingThroughV2ToV3() = verifyMigration("保存中断", from = 1, to = 3)
 
+    @Test fun migrateV3KeepsTranscriptsAndCascadesSpeakerData() {
+        helper.createDatabase(databaseName, 3).use { db ->
+            db.execSQL("""INSERT INTO RecordingEntity VALUES
+                (1,'旧标题','1.m4a','/test/1.m4a','audio/mp4',3000,123,1,2,'Saved','mic',NULL,1)""")
+            db.execSQL("""INSERT INTO AiJobEntity
+                (id,recordingId,type,status,attemptCount,maxAttempts,createdAt,updatedAt,startedAt,finishedAt)
+                VALUES (2,1,'TRANSCRIPTION','SUCCEEDED',2,3,11,15,12,15)""")
+            db.execSQL("INSERT INTO TranscriptSegmentEntity VALUES (3,2,0,100,2100,'旧稿',15)")
+        }
+        helper.runMigrationsAndValidate(databaseName, 4, true, MIGRATION_3_4).use { db ->
+            db.execSQL("PRAGMA foreign_keys=ON")
+            db.query("""SELECT * FROM RecordingEntity r JOIN AiJobEntity j ON r.id=j.recordingId
+                JOIN TranscriptSegmentEntity s ON j.id=s.jobId WHERE r.title='旧标题' AND r.titleIsCustom=1
+                AND r.path='/test/1.m4a' AND j.attemptCount=2 AND j.maxAttempts=3 AND j.startedAt=12
+                AND j.finishedAt=15 AND j.status='SUCCEEDED' AND s.text='旧稿' AND s.startMs=100
+                AND s.endMs=2100""").use { assertEquals(1, it.count) }
+            db.execSQL("INSERT INTO SpeakerName VALUES(1,1,'小张')")
+            db.execSQL("INSERT INTO SpeakerTurn VALUES(1,100,2100,1,1)")
+            db.query("PRAGMA foreign_key_check").use { assertEquals(0, it.count) }
+            db.execSQL("DELETE FROM RecordingEntity WHERE id=1")
+            for (table in listOf("SpeakerName","SpeakerTurn","AiJobEntity","TranscriptSegmentEntity")) {
+                db.query("SELECT * FROM $table").use { assertEquals(0, it.count) }
+            }
+        }
+    }
+
     private fun verifyMigration(error: String?, from: Int = 1, to: Int = 2) {
         val legacy = RecordingEntity(
             id = 1001L, title = "迁移验证录音", fileName = "1001.m4a",

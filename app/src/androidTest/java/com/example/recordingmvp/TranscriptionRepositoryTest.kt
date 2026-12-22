@@ -686,6 +686,56 @@ class TranscriptionRepositoryTest {
         assertTrue(repository.retry(first.jobId, 30_005))
     }
 
+    @Test fun speakerEditsSurviveRetranscriptionAndDeleteWithRecording() = runBlocking {
+        val tasks = SpeakerTasks(db, TranscriptionExecutions(), Mutex(), this, files.root,
+            LocalTranscriptionModel(files.root, this, true)) {}
+        assertNull(tasks.claim(1001))
+        assertTrue(repository.complete(start(), success, 3))
+        val job = requireNotNull(tasks.claim(1001))
+        assertNull(tasks.claim(1001))
+        assertTrue(tasks.publish(job, listOf(SpeakerTurn(1001, 0, 20, 1))))
+        assertNull(tasks.claim(1001))
+        val dao = db.speakers()
+        dao.rename(SpeakerName(1001, 2, "小张"))
+        dao.correct(1001, 0, 10, 2)
+        val revised = TranscriptionOutcome.Success(listOf(TranscriptionSegmentDraft(0, 1, 11, "新文字")))
+        assertTrue(repository.complete(start(10), revised, 13))
+        val hit = requireNotNull(db.library().search("%新文字%").first().single().hit)
+        assertEquals(1L, hit.startMs)
+        val detail = tasks.observe(1001).first()
+        assertEquals("小张", detail.names.label(detail.turns.speakerAt(hit.startMs, 11)))
+        assertEquals(0, detail.turns.speakerAt(30, 50))
+        dao.correct(1001, 1, 11, 0)
+        assertEquals(0, dao.turns(1001).first().speakerAt(1, 11))
+        db.library().remove(1001, recording.fileName)
+        assertEquals(0, rowCount("SpeakerTurn"))
+        assertEquals(0, rowCount("SpeakerName"))
+    }
+
+    @Test fun interruptedCancelledAndDeletedSpeakerAttemptsCannotPublish() = runBlocking {
+        val executions = TranscriptionExecutions()
+        val tasks = SpeakerTasks(db, executions, Mutex(), this, files.root,
+            LocalTranscriptionModel(files.root, this, true)) {}
+        assertTrue(repository.complete(start(), success, 3))
+        val turns = listOf(SpeakerTurn(1001, 0, 20, 1))
+        val interrupted = requireNotNull(tasks.claim(1001))
+        assertEquals(1, db.speakers().finish(null, AiJobStatus.FAILED.name, 5, "中断"))
+        assertFalse(tasks.publish(interrupted, turns))
+        val cancelled = requireNotNull(tasks.claim(1001))
+        assertEquals(1, db.speakers().finish(cancelled, AiJobStatus.CANCELLED.name, 6, "取消"))
+        assertFalse(tasks.publish(cancelled, turns))
+        val late = requireNotNull(tasks.claim(1001))
+        val running = launch(start = CoroutineStart.UNDISPATCHED) {
+            executions.track(1001) { awaitCancellation() }
+        }
+        db.library().remove(1001, recording.fileName)
+        assertEquals(1, executions.cancelRecording(1001))
+        running.join()
+        assertTrue(running.isCancelled)
+        assertFalse(tasks.publish(late, turns))
+        assertEquals(0, rowCount("SpeakerTurn"))
+    }
+
     private suspend fun start(now: Long = 1): TranscriptionAttempt {
         val id = requireNotNull(repository.enqueue(recording.id, now))
         return requireNotNull(repository.start(id, now + 1))

@@ -64,14 +64,16 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
 }
 
 @Database(
-    entities = [RecordingEntity::class, AiJobEntity::class, TranscriptSegmentEntity::class],
-    version = 3,
+    entities = [RecordingEntity::class, AiJobEntity::class, TranscriptSegmentEntity::class,
+        SpeakerName::class, SpeakerTurn::class],
+    version = 4,
     exportSchema = true
 )
 abstract class RecordingDb : RoomDatabase() {
     abstract fun recordings(): Recordings
     abstract fun library(): LibraryDao
     internal abstract fun transcription(): TranscriptionDao
+    internal abstract fun speakers(): SpeakerDao
 }
 
 enum class Stage { Idle, RequestingPermission, Starting, Recording, Paused, Finalizing, Saved, Failed, RecoverableInterrupted }
@@ -122,18 +124,25 @@ fun File.lowSpace() = android.os.StatFs(absolutePath).availableBytes < 8L * 1024
 
 class RecorderApp : Application(), RecordingServiceBridge {
     private val db by lazy { Room.databaseBuilder(this, RecordingDb::class.java, "recordings.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3).build() }
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build() }
     val dao by lazy { db.recordings() }
     val library by lazy { db.library() }
     private val transcriptionExecutions = TranscriptionExecutions()
     private val transcriptionDrain = Mutex()
     private val transcriptionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     internal val localModel by lazy { LocalTranscriptionModel(filesDir, transcriptionScope) }
+    internal val speakerModel by lazy { LocalTranscriptionModel(filesDir, transcriptionScope, speakers = true) }
+    internal val speakers by lazy {
+        SpeakerTasks(db, transcriptionExecutions, transcriptionDrain, transcriptionScope, filesDir, speakerModel) {
+            transcriptionStartup.await()
+        }
+    }
     private val manualTranscription by lazy { transcriptionCoordinator(LocalSpeechTranscriber(localModel.directory)) }
     private val submission = MutableStateFlow<Map<Long, Boolean>>(emptyMap())
     private val transcriptionStartup = transcriptionScope.async(start = CoroutineStart.LAZY) {
             val startup = TranscriptionRepository.Startup(db)
             startup.recoverInterruptedJobs(System.currentTimeMillis())
+            db.speakers().finish(null, AiJobStatus.FAILED.name, System.currentTimeMillis(), "上次处理被中断")
             startup.repository
         }
     val playbackPositions = PlaybackPositions()

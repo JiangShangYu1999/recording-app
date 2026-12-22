@@ -26,15 +26,16 @@ internal sealed interface ModelState {
     data class Failed(val message: String) : ModelState
 }
 
-internal class LocalTranscriptionModel(filesDir: File, private val scope: CoroutineScope) {
+internal class LocalTranscriptionModel(filesDir: File, private val scope: CoroutineScope, val speakers: Boolean = false) {
     private val models = File(filesDir, "models")
-    val directory = File(models, "sense-voice-int8")
+    val directory = File(models, if (speakers) "speakers-v1" else "sense-voice-int8")
     private val mutableState = MutableStateFlow<ModelState>(ModelState.Checking)
     val state = mutableState.asStateFlow()
 
     init {
         scope.launch {
-            mutableState.value = if (hasModelFiles(directory)) ModelState.Ready else ModelState.Missing
+            val ready = if (speakers) hasSpeakerFiles(directory) else hasModelFiles(directory)
+            mutableState.value = if (ready) ModelState.Ready else ModelState.Missing
         }
     }
 
@@ -46,14 +47,21 @@ internal class LocalTranscriptionModel(filesDir: File, private val scope: Corout
             var stage: File? = null
             try {
                 Files.createDirectories(models.toPath())
-                stage = File(models, ".sense-voice-install")
+                stage = File(models, if (speakers) ".speakers-install" else ".sense-voice-install")
                 clearModelStaging(stage)
                 Files.createDirectory(stage.toPath())
                 val archive = File(stage, "download")
-                downloadArchive(archive)
-                mutableState.value = ModelState.Installing
                 val extracted = File(stage, "model").apply { check(mkdir()) }
-                extractModelArchive(archive, extracted)
+                if (speakers) {
+                    downloadArchive(archive, SEG_URL, SEG_SIZE, SEG_HASH)
+                    downloadArchive(File(extracted, "camp.onnx"), CAMP_URL, CAMP_SIZE, CAMP_HASH, SEG_SIZE)
+                    mutableState.value = ModelState.Installing
+                    extractModelArchive(archive, extracted, speakers = true)
+                } else {
+                    downloadArchive(archive, ARCHIVE_URL, ARCHIVE_SIZE, ARCHIVE_SHA256)
+                    mutableState.value = ModelState.Installing
+                    extractModelArchive(archive, extracted)
+                }
                 val previous = File(stage, "previous")
                 if (directory.exists()) Files.move(directory.toPath(), previous.toPath(), ATOMIC_MOVE)
                 try {
@@ -80,11 +88,11 @@ internal class LocalTranscriptionModel(filesDir: File, private val scope: Corout
         }
     }
 
-    private suspend fun downloadArchive(file: File) {
-        val connection = openModelConnection()
+    private suspend fun downloadArchive(file: File, url: String, size: Long, hash: String, offset: Long = 0) {
+        val connection = openModelConnection(url)
         try {
             val responseSize = connection.contentLengthLong.takeIf { it > 0 }
-            if (responseSize != null && responseSize != ARCHIVE_SIZE) throw ModelArchiveMismatch()
+            if (responseSize != null && responseSize != size) throw ModelArchiveMismatch()
             val digest = MessageDigest.getInstance("SHA-256")
             var received = 0L
             var nextUpdate = 0L
@@ -96,24 +104,25 @@ internal class LocalTranscriptionModel(filesDir: File, private val scope: Corout
                         val count = input.read(buffer)
                         if (count < 0) break
                         received += count
-                        if (received > ARCHIVE_SIZE) throw ModelArchiveMismatch()
+                        if (received > size) throw ModelArchiveMismatch()
                         output.write(buffer, 0, count)
                         digest.update(buffer, 0, count)
                         if (received >= nextUpdate) {
-                            mutableState.value = ModelState.Downloading(received, responseSize)
+                            mutableState.value = ModelState.Downloading(offset + received,
+                                if (speakers) SEG_SIZE + CAMP_SIZE else responseSize)
                             nextUpdate = received + 256 * 1024
                         }
                     }
                 }
             }
-            verifyModelDownload(received, digest.digest(), ARCHIVE_SIZE, ARCHIVE_SHA256)
+            verifyModelDownload(received, digest.digest(), size, hash)
         } finally {
             connection.disconnect()
         }
     }
 
-    private fun openModelConnection(): HttpsURLConnection {
-        var url = URL(ARCHIVE_URL)
+    private fun openModelConnection(source: String): HttpsURLConnection {
+        var url = URL(source)
         repeat(5) {
             check(url.protocol == "https" && url.host in MODEL_HOSTS && url.userInfo == null)
             val connection = (url.openConnection() as HttpsURLConnection).apply {
@@ -162,14 +171,26 @@ internal fun verifyModelDownload(bytes: Long, digest: ByteArray, expectedBytes: 
     }
 }
 
+private const val RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
+private const val SEG_FOLDER = "sherpa-onnx-pyannote-segmentation-3-0"
+private const val SEG_URL = "$RELEASE/speaker-segmentation-models/$SEG_FOLDER.tar.bz2"
+private const val SEG_SIZE = 6958444L
+private const val SEG_HASH = "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488"
+private const val CAMP_URL = "$RELEASE/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+private const val CAMP_SIZE = 28281139L
+private const val CAMP_HASH = "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25"
 private val requiredModelFiles = setOf("model.int8.onnx", "tokens.txt", "LICENSE")
+
+internal fun hasSpeakerFiles(directory: File) = File(directory, "camp.onnx").length() == CAMP_SIZE &&
+    File(directory, "model.int8.onnx").length() == 1540506L && File(directory, "LICENSE").isFile
 
 internal fun hasModelFiles(directory: File) = requiredModelFiles.all { name ->
     val file = File(directory, name)
     file.isFile && file.canRead() && file.length() > 0
 }
 
-internal fun extractModelArchive(archive: File, destination: File) {
+internal fun extractModelArchive(archive: File, destination: File, speakers: Boolean = false) {
+    val folder = if (speakers) SEG_FOLDER else LocalTranscriptionModel.ARCHIVE_FOLDER
     val written = mutableSetOf<String>()
     archive.inputStream().buffered().use { input ->
         TarArchiveInputStream(BZip2CompressorInputStream(input)).use { tar ->
@@ -177,7 +198,7 @@ internal fun extractModelArchive(archive: File, destination: File) {
                 val entry = tar.nextEntry ?: break
                 val path = entry.name.removePrefix("./")
                 check(!path.startsWith('/') && '\\' !in path && ':' !in path && ".." !in path.split('/'))
-                val name = path.removePrefix(LocalTranscriptionModel.ARCHIVE_FOLDER + "/")
+                val name = path.removePrefix("$folder/")
                 if (name !in requiredModelFiles && name != "README.md") continue
                 val limit = if (name == "model.int8.onnx") 260L * 1024 * 1024 else 1024L * 1024
                 check(entry.isFile && entry.size in 1..limit && written.add(name))
@@ -187,5 +208,5 @@ internal fun extractModelArchive(archive: File, destination: File) {
             }
         }
     }
-    check(hasModelFiles(destination))
+    check(if (speakers) hasSpeakerFiles(destination) else hasModelFiles(destination))
 }

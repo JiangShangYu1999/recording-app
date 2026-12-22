@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 internal const val TRANSCRIPTION_MODEL_PAGE = "本地转写模型"
+internal const val SPEAKER_MODEL_PAGE = "说话人分离模型"
 
 internal data class ModelDownloadUi(val text: String, val action: String? = null)
 
@@ -40,9 +41,11 @@ internal fun ModelState.downloadUi() = when (this) {
 @Composable
 internal fun LocalModelSettings(model: LocalTranscriptionModel) {
     val state by model.state.collectAsStateWithLifecycle()
-    val ui = state.downloadUi()
+    val ui = if (model.speakers && state == ModelState.Missing)
+        ModelDownloadUi("下载约 35 MB，安装后约 30 MB。建议使用 Wi-Fi。", "下载模型")
+    else state.downloadUi()
     Column(Modifier.fillMaxWidth().panel(18).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("SenseVoiceSmall INT8", fontWeight = FontWeight.Bold)
+        Text(if (model.speakers) "仅在本机处理，录音不会上传" else "SenseVoiceSmall INT8", fontWeight = FontWeight.Bold)
         Text(ui.text, color = if (state is ModelState.Failed) red else muted)
         val progress = state as? ModelState.Downloading
         when {
@@ -76,12 +79,17 @@ internal data class SearchTarget(val segmentId: Long, val startMs: Long) {
 @Composable
 internal fun Transcript(
     id: Long, store: RecorderApp, playback: Playback, playbackAllowed: Boolean, modifier: Modifier,
-    assistant: () -> Unit, openModelSettings: () -> Unit, searchTarget: SearchTarget?, playAt: (Long) -> Unit
+    assistant: () -> Unit, openModelSettings: (String) -> Unit, searchTarget: SearchTarget?, playAt: (Long) -> Unit
 ) {
     var refresh by remember(id) { mutableIntStateOf(0) }
     val flow = remember(id, refresh) { store.observeTranscript(id) }
     val observed by flow.collectAsStateWithLifecycle(null)
     val model by store.localModel.state.collectAsStateWithLifecycle()
+    val speakers by remember(id) { store.speakers.observe(id) }.collectAsStateWithLifecycle(SpeakerDetail())
+    var editing by remember(id) { mutableStateOf<TranscriptSegmentEntity?>(null) }
+    editing?.let { segment ->
+        SpeakerEditor(id, segment, speakers, store.speakers.dao) { editing = null }
+    }
     val detail = observed
     val listState = rememberLazyListState()
     var consumed by rememberSaveable(id) { mutableStateOf(false) }
@@ -108,8 +116,14 @@ internal fun Transcript(
         LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState, verticalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(bottom = 12.dp)) {
             item {
-                TranscriptAction(detail, model, openModelSettings, { refresh++ }) {
-                    store.generateTranscript(id, detail?.job?.id)
+                Column {
+                    TranscriptAction(detail, model, { openModelSettings(TRANSCRIPTION_MODEL_PAGE) }, { refresh++ }) {
+                        store.generateTranscript(id, detail?.job?.id)
+                    }
+                    if (speakers.busy || (!detail?.segments.isNullOrEmpty() && speakers.turns.isEmpty()))
+                        SpeakerAction(id, store, speakers, playbackAllowed && playback.ready) {
+                            openModelSettings(SPEAKER_MODEL_PAGE)
+                        }
                 }
             }
             items(detail?.segments.orEmpty(), key = { it.id }) { segment ->
@@ -120,7 +134,17 @@ internal fun Transcript(
                     else Modifier.panel(14)
                 ).clickable(enabled = seekable, role = Role.Button) { playAt(segment.startMs) }
                     .heightIn(min = 48.dp).padding(12.dp)) {
-                    Text(clock(segment.startMs), fontSize = 12.sp, color = muted)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(clock(segment.startMs), fontSize = 12.sp, color = muted)
+                        if (speakers.turns.isNotEmpty()) {
+                            val who = remember(segment, speakers.turns) {
+                                speakers.turns.speakerAt(segment.startMs, segment.endMs)
+                            }
+                            TextButton({ editing = segment }, Modifier.heightIn(min = 48.dp)) {
+                                Text("${speakers.names.label(who)} · 纠正")
+                            }
+                        }
+                    }
                     Text(segment.text, fontSize = 15.sp)
                 }
             }

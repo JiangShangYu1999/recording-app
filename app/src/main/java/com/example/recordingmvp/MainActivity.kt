@@ -79,7 +79,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 fun detail(id: Long) = go(detailRoute(id))
-                val inDetail = current in listOf(DETAIL_ROUTE, "AI 助手", TRANSCRIPTION_MODEL_PAGE)
+                val inDetail = current in listOf(DETAIL_ROUTE, "AI 助手", TRANSCRIPTION_MODEL_PAGE, SPEAKER_MODEL_PAGE)
                 LaunchedEffect(openRecorder, session.stage, inDetail) {
                     if (openRecorder || (!inDetail && session.stage == Stage.RecoverableInterrupted)) {
                         drawer = false
@@ -95,8 +95,8 @@ class MainActivity : ComponentActivity() {
                             }
                             composable("人物") { People(::go) }
                             composable("个人资料") { ProfileScreen(profiles) { nav.popBackStack() } }
-                            listOf("设置", "帮助与反馈", "隐私政策", "用户协议", "关于我们", TRANSCRIPTION_MODEL_PAGE).forEach { page ->
-                                composable(page) { SettingsPage(page, { nav.popBackStack() }, ::go, model.store.localModel) }
+                            listOf("设置", "帮助与反馈", "隐私政策", "用户协议", "关于我们", TRANSCRIPTION_MODEL_PAGE, SPEAKER_MODEL_PAGE).forEach { page ->
+                                composable(page) { SettingsPage(page, { nav.popBackStack() }, ::go, model.store) }
                             }
                             composable("录音") { page ->
                                 RecorderScreen(session, ::go, {
@@ -117,7 +117,7 @@ class MainActivity : ComponentActivity() {
                                     SearchTarget(args.getLong("segmentId"), args.getLong("startMs")) else null
                                 DetailScreen(args.getLong("id"), model.store.library,
                                     model.store, session.stage, ::open, { go("AI 助手") },
-                                    { go(TRANSCRIPTION_MODEL_PAGE) },
+                                    ::go,
                                     fromSearch, target) {
                                     if (nav.currentBackStackEntry == page) nav.popBackStack()
                                 }

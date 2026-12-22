@@ -74,7 +74,7 @@ internal class LocalSpeechTranscriber(private val modelDirectory: File) : Speech
     }
 }
 
-private suspend fun decodeAudio(file: File, consume: suspend (FloatArray, Long, Long) -> Unit) {
+internal suspend fun decodeAudio(file: File, consume: suspend (FloatArray, Long, Long) -> Unit) {
     val extractor = MediaExtractor()
     try {
         extractor.setDataSource(file.path)
