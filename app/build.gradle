@@ -19,6 +19,18 @@ android {
     sourceSets {
         androidTest.assets.srcDir("$projectDir/schemas")
     }
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'
+            universalApk false
+        }
+    }
+    packagingOptions {
+        jniLibs { useLegacyPackaging true }
+        dex { useLegacyPackaging true }
+    }
     buildFeatures { compose true }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

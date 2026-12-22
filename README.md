@@ -6,12 +6,14 @@ Android 10（API 29）起，编译和目标 API 35。com.example.recordingmvp �
 
 在 Android Studio 打开本目录，将 Gradle JDK 设为本机 JDK 21，并配置 Android SDK。需要 Platform 35、Build Tools 34.0.0。用终端构建时，将 `JAVA_HOME` 指向本机 JDK 21，并通过 `ANDROID_HOME` 或本地 `local.properties` 指定 SDK。
 
-在工程目录用 PowerShell 构建和安装，以下命令假设只有一个测试设备。
+在工程目录用 PowerShell 构建和安装。构建按 CPU 架构生成独立 APK，安装前用 `adb shell getprop ro.product.cpu.abi` 查看设备架构。以下以 x86_64 模拟器为例，常见 ARM64 手机使用 `app-arm64-v8a-debug.apk`。
 
 ```powershell
 .\gradlew.bat assembleDebug lintDebug testDebugUnitTest
-adb install -r .\app\build\outputs\apk\debug\app-debug.apk
+adb install -r .\app\build\outputs\apk\debug\app-x86_64-debug.apk
 adb shell am start -n com.example.recordingmvp/.MainActivity
 ```
 
 点击底部录音后点开始录音。只在获得同意后录制。文件保存在应用私有目录，卸载会丢失。录音过程中退出页面不停止录音。后续更新 Room 表结构时须添加显式迁移，保留已有 ID 和文件映射。
+
+首次使用本地转写时，在「我的 → 设置 → 本地转写模型」手动下载，再到录音详情生成文字稿。模型权重单独存放在应用私有目录。
