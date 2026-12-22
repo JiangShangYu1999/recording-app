@@ -27,7 +27,7 @@ internal data class ModelDownloadUi(val text: String, val action: String? = null
 
 internal fun ModelState.downloadUi() = when (this) {
     ModelState.Checking -> ModelDownloadUi("正在检查模型…")
-    ModelState.Missing -> ModelDownloadUi("解压后约 228 MB，建议在 Wi-Fi 下下载。", "下载模型")
+    ModelState.Missing -> ModelDownloadUi("下载约 163 MB，解压后约 228 MB，建议在 Wi-Fi 下下载。", "下载模型")
     is ModelState.Downloading -> {
         val received = fileSize(bytes)
         val progress = total?.let { "$received / ${fileSize(it)}（${bytes * 100 / it}%）" } ?: received
@@ -38,12 +38,17 @@ internal fun ModelState.downloadUi() = when (this) {
     is ModelState.Failed -> ModelDownloadUi(message, "重新下载")
 }
 
+internal fun ModelState.speakerInstallUi() = when (this) {
+    ModelState.Missing -> ModelDownloadUi("说话人模型已包含在安装包中，点击安装即可，无需联网。", "安装模型")
+    ModelState.Installing -> ModelDownloadUi("正在安装并校验内置说话人模型…")
+    is ModelState.Failed -> ModelDownloadUi(message, "重新安装")
+    else -> downloadUi()
+}
+
 @Composable
 internal fun LocalModelSettings(model: LocalTranscriptionModel) {
     val state by model.state.collectAsStateWithLifecycle()
-    val ui = if (model.speakers && state == ModelState.Missing)
-        ModelDownloadUi("下载约 35 MB，安装后约 30 MB。建议使用 Wi-Fi。", "下载模型")
-    else state.downloadUi()
+    val ui = if (model.speakers) state.speakerInstallUi() else state.downloadUi()
     Column(Modifier.fillMaxWidth().panel(18).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(if (model.speakers) "仅在本机处理，录音不会上传" else "SenseVoiceSmall INT8", fontWeight = FontWeight.Bold)
         Text(ui.text, color = if (state is ModelState.Failed) red else muted)
@@ -88,7 +93,10 @@ internal fun Transcript(
     val speakers by remember(id) { store.speakers.observe(id) }.collectAsStateWithLifecycle(SpeakerDetail())
     var editing by remember(id) { mutableStateOf<TranscriptSegmentEntity?>(null) }
     editing?.let { segment ->
-        SpeakerEditor(id, segment, speakers, store.speakers.dao) { editing = null }
+        SpeakerEditor(id, segment, speakers, store, {
+            editing = null
+            openModelSettings(SPEAKER_MODEL_PAGE)
+        }) { editing = null }
     }
     val detail = observed
     val listState = rememberLazyListState()
@@ -145,7 +153,9 @@ internal fun Transcript(
                                 speakers.turns.speakerAt(segment.startMs, segment.endMs)
                             }
                             TextButton({ editing = segment }, Modifier.heightIn(min = 48.dp)) {
-                                Text("${speakers.names.label(who)} · 纠正")
+                                val auto = speakers.matches.any { it.match.speaker == who && it.match.matchSource == "AUTO" }
+                                val suffix = if (auto) " · 自动识别" else ""
+                                Text("${speakers.names.label(who)}$suffix · 纠正")
                             }
                         }
                     }

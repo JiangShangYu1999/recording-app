@@ -61,6 +61,30 @@ class RecordingMigrationTest {
         }
     }
 
+    @Test fun migrateV4PreservesExistingRowsWithoutInferringIdentities() {
+        helper.createDatabase(databaseName, 4).use { db ->
+            db.execSQL("""INSERT INTO RecordingEntity VALUES
+                (1,'旧标题','1.m4a','/test/1.m4a','audio/mp4',3000,123,1,2,'Saved','mic',NULL,1)""")
+            db.execSQL("""INSERT INTO AiJobEntity
+                (id,recordingId,type,status,attemptCount,maxAttempts,createdAt,updatedAt,startedAt,finishedAt)
+                VALUES (2,1,'TRANSCRIPTION','SUCCEEDED',2,3,11,15,12,15)""")
+            db.execSQL("INSERT INTO TranscriptSegmentEntity VALUES (3,2,0,100,2100,'旧稿',15)")
+            db.execSQL("INSERT INTO SpeakerName VALUES(1,1,'小张')")
+            db.execSQL("INSERT INTO SpeakerTurn VALUES(1,100,2100,1,1)")
+        }
+        helper.runMigrationsAndValidate(databaseName, 5, true, MIGRATION_4_5).use { db ->
+            db.query("""SELECT * FROM RecordingEntity r JOIN AiJobEntity j ON j.recordingId=r.id
+                JOIN TranscriptSegmentEntity s ON s.jobId=j.id JOIN SpeakerName n ON n.recordingId=r.id
+                JOIN SpeakerTurn t ON t.recordingId=r.id AND t.speaker=n.speaker
+                WHERE r.path='/test/1.m4a' AND r.title='旧标题' AND j.status='SUCCEEDED' AND s.text='旧稿'
+                AND n.name='小张' AND t.manual=1 AND t.startMs=100 AND t.endMs=2100""").use { assertEquals(1, it.count) }
+            for (table in listOf("Person","SpeakerPersonMatch","PersonVoiceprint")) {
+                db.query("SELECT * FROM $table").use { assertEquals(0, it.count) }
+            }
+            db.query("PRAGMA foreign_key_check").use { assertEquals(0, it.count) }
+        }
+    }
+
     private fun verifyMigration(error: String?, from: Int = 1, to: Int = 2) {
         val legacy = RecordingEntity(
             id = 1001L, title = "迁移验证录音", fileName = "1001.m4a",

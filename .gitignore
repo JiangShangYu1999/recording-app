@@ -17,3 +17,6 @@ local.properties
 .DS_Store
 captures/
 .cxx/
+*.onnx
+*.tar.bz2
+**/src/*/assets/models/

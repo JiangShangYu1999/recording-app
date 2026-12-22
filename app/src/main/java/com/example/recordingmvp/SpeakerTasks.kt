@@ -12,15 +12,17 @@ internal class SpeakerTasks(
     private val drain: Mutex, private val scope: CoroutineScope, private val files: File,
     private val model: LocalTranscriptionModel, private val startup: suspend () -> Unit
 ) {
+    val memory = VoiceMemory(db, files, model, drain)
     val dao = db.speakers()
     private val jobs = db.transcription()
     private val active = MutableStateFlow<Map<Long, Job>>(emptyMap())
     private val failures = MutableStateFlow<Set<Long>>(emptySet())
 
-    fun observe(id: Long) = combine(jobs.watchLatest(id, SPEAKER_TYPE), dao.turns(id), dao.names(id),
+    fun observe(id: Long) = combine(jobs.watchLatest(id, SPEAKER_TYPE), dao.turns(id),
+        combine(dao.names(id), memory.people.matches(id)) { local, matches -> speakerLabels(local, matches) to matches },
         active, failures) { job, turns, names, running, failed ->
-        SpeakerDetail(turns, names.associate { it.speaker to it.name }, id in running,
-            if (id in failed) "处理失败，请重试" else job?.errorMessage)
+        SpeakerDetail(turns, names.first, id in running,
+            if (id in failed) "处理失败，请重试" else job?.errorMessage, names.second)
     }.catch { emit(SpeakerDetail(error = "暂时无法读取说话人")) }
 
     fun cancel(id: Long) { active.value[id]?.cancel() }
@@ -41,7 +43,17 @@ internal class SpeakerTasks(
                             ensureActive()
                             val turns = separate(model.directory, audio, id, item.durationMs)
                             ensureActive()
-                            publish(job, turns)
+                            if (publish(job, turns)) {
+                                try {
+                                    memory.recognize(id, turns)
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (_: Exception) {
+                                    // Optional identification must not invalidate successful diarization.
+                                } catch (_: LinkageError) {
+                                    // Keep A/B/C if the embedding engine is unavailable.
+                                }
+                            }
                         } catch (cancel: CancellationException) {
                             withContext(NonCancellable) { finish(job, AiJobStatus.CANCELLED, "已取消") }
                             throw cancel
@@ -99,5 +111,5 @@ internal fun speakerFailure(durationMs: Long, error: Throwable): String = when {
 
 internal data class SpeakerDetail(
     val turns: List<SpeakerTurn> = emptyList(), val names: Map<Int, String> = emptyMap(),
-    val busy: Boolean = false, val error: String? = null
+    val busy: Boolean = false, val error: String? = null, val matches: List<NamedMatch> = emptyList()
 )

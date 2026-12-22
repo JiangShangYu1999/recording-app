@@ -94,14 +94,14 @@ fun MyDrawer(model: ProfileModel, close: () -> Unit, go: (String) -> Unit) {
 }
 
 @Composable
-fun People(newRecording: () -> Unit) {
+internal fun EmptyPeople(newRecording: () -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Text("人物", Modifier.fillMaxWidth().semantics { heading() }, fontWeight = FontWeight.Bold, fontSize = 22.sp)
         Spacer(Modifier.height(96.dp))
         Wave(92, ink)
         Text("还没有人物", Modifier.padding(top = 22.dp).semantics { heading() }, fontSize = 21.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(18.dp))
+        Text("在录音详情点「纠正」，可以把说话人保存到人物。", Modifier.padding(vertical = 18.dp))
         Button(newRecording, Modifier.widthIn(min = 176.dp).heightIn(min = 52.dp)) { Text("去录音") }
     }
 }

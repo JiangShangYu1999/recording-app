@@ -99,7 +99,7 @@ class MainActivity : ComponentActivity() {
                             composable("首页") { page ->
                                 Home(items, session, ::go, ::open, ::detail, profiles, avatarFocus, { newRecording(page) }) { drawer = true }
                             }
-                            composable("人物") { page -> People { newRecording(page) } }
+                            composable("人物") { page -> PeoplePage(model.store.speakers.memory.people, ::detail) { newRecording(page) } }
                             composable("个人资料") { ProfileScreen(profiles) { nav.popBackStack() } }
                             listOf("设置", "帮助与反馈", "隐私政策", "用户协议", "关于我们", TRANSCRIPTION_MODEL_PAGE, SPEAKER_MODEL_PAGE).forEach { page ->
                                 composable(page) { SettingsPage(page, { nav.popBackStack() }, ::go, model.store) }

@@ -711,6 +711,114 @@ class TranscriptionRepositoryTest {
         assertTrue(repository.retry(first.jobId, 30_005))
     }
 
+    @Test fun personLifecycleAndIndependentCascades() = runBlocking {
+        val dao = db.people()
+        val memory = VoiceMemory(db, files.root, LocalTranscriptionModel(files.root, this, true), Mutex())
+        assertTrue(repository.complete(start(), success, 3))
+        assertTrue(memory.assign(1001, 1, "同名", null, false))
+        assertFalse(memory.assign(1001, 2, "同名", null, true))
+        val link = requireNotNull(dao.match(1001, 1))
+        val person = link.personId
+        val other = requireNotNull(dao.match(1001, 2)).personId
+        assertNotEquals(person, other)
+        assertTrue(dao.templates(person).isEmpty())
+        dao.suggest(link.copy(personId = other, matchSource = "AUTO"))
+        assertEquals(link, dao.match(1001, 1))
+        dao.rename(person, "新名", 12)
+        assertEquals("新名", dao.matches(1001).first().single { it.match.personId == person }.name)
+        db.recordings().insert(recording.copy(id = 1002, fileName = "1002.m4a"))
+        dao.link(link.copy(recordingId = 1002, matchSource = "AUTO"))
+        for (id in listOf(1001L, 1002L)) {
+            val sample = VoiceSample(SpeakerTurn(id, 0, 2200, 1), floatArrayOf(1f, 0f))
+            dao.add(sample.template(person, false, 1))
+            dao.add(sample.template(person, true, 2))
+        }
+        assertEquals(2, dao.templates(person).size)
+        assertTrue(dao.templates(person).all { it.source == "MANUAL_CORRECTION" })
+        assertEquals(2, dao.recordings(person).first().size)
+        db.library().remove(1002, "1002.m4a")
+        assertEquals(1001L, dao.templates(person).single().recordingId)
+        assertNull(dao.match(1002, 1))
+        assertEquals(1, dao.list().first().single { it.id == person }.recordings)
+        assertEquals(1, dao.remove(person))
+        assertNull(dao.match(1001, 1))
+        assertTrue(dao.templates(person).isEmpty())
+        assertEquals(2, rowCount("TranscriptSegmentEntity"))
+        assertTrue(File(recording.path).isFile)
+        assertNotNull(db.transcription().recording(1001))
+        assertNotNull(dao.match(1001, 2))
+    }
+
+    @Test fun bundledAssetsInstallOfflineAndRunNativeExtractor() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val model = LocalTranscriptionModel(files.root, this, true) { context.assets.open(it) }
+        assertEquals(ModelState.Missing, model.state.first { it != ModelState.Checking })
+        model.download()
+        assertEquals(ModelState.Ready, model.state.first { it != ModelState.Installing })
+        assertTrue(hasSpeakerFiles(model.directory))
+        val camp = File(model.directory, "camp.onnx")
+        assertEquals(28281139L, camp.length())
+        assertEquals(1540506L, File(model.directory, "model.int8.onnx").length())
+        assertEquals(11358L, File(model.directory, "LICENSE-campplus.txt").length())
+        val engine = com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor(config =
+            com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig(model = camp.path, numThreads = 2))
+        try {
+            val pcm = FloatArray(48000) { (.2 * kotlin.math.sin(it * .13)).toFloat() }
+            val vector = requireNotNull(embedding(engine, pcm))
+            assertEquals(engine.dim(), vector.size)
+            assertEquals(1.0, vector.sumOf { it.toDouble() * it }, .0001)
+        } finally { engine.release() }
+        val reused = LocalTranscriptionModel(files.root, this, true) { error("must not reinstall") }
+        assertEquals(ModelState.Ready, reused.state.first { it != ModelState.Checking })
+        reused.download()
+        assertEquals(ModelState.Ready, reused.state.value)
+    }
+
+    @Test fun syntheticAudioRegistersAndMatchesAcrossFilesWithoutLearningFromPredictions() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val model = LocalTranscriptionModel(files.root, this, true) { context.assets.open(it) }
+        model.state.first { it != ModelState.Checking }
+        model.download()
+        assertEquals(ModelState.Ready, model.state.first { it != ModelState.Installing })
+        // MediaExtractor sniffs the PCM WAV header. Keep the application's numeric file naming rule.
+        val bytes = 16000 * 8 * 2
+        val wav = java.nio.ByteBuffer.allocate(44 + bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        wav.put("RIFF".toByteArray()).putInt(36 + bytes).put("WAVEfmt ".toByteArray()).putInt(16)
+        wav.putShort(1).putShort(1).putInt(16000).putInt(32000).putShort(2).putShort(16)
+        wav.put("data".toByteArray()).putInt(bytes)
+        repeat(bytes / 2) { wav.putShort((8000 * kotlin.math.sin(it * .13)).toInt().toShort()) }
+        for (id in listOf(1002L, 1003L)) {
+            val file = files.newFile("$id.m4a").apply { writeBytes(wav.array()) }
+            db.recordings().insert(recording.copy(id = id, path = file.path, fileName = file.name, durationMs = 8000))
+            db.speakers().insert(listOf(SpeakerTurn(id, 0, 8000, 1)))
+        }
+        val memory = VoiceMemory(db, files.root, model, Mutex())
+        val dao = memory.people
+        assertTrue(memory.assign(1002, 1, "测试", null, true))
+        val person = requireNotNull(dao.match(1002, 1)).personId
+        assertEquals(2, dao.templates(person).size)
+        memory.recognize(1003, dao.snapshot(1003))
+        assertEquals(person, dao.match(1003, 1)?.personId)
+        assertEquals("AUTO", dao.match(1003, 1)?.matchSource)
+        assertEquals(2, dao.templates(person).size)
+        memory.local(1003, 1, "本地")
+        memory.recognize(1003, dao.snapshot(1003))
+        assertNull(dao.match(1003, 1))
+        assertTrue(memory.assign(1002, 2, "纠正目标", null, false))
+        val target = requireNotNull(dao.match(1002, 2)).personId
+        assertTrue(memory.correct(SpeakerTurn(1002, 0, 4000, 2, true), target))
+        assertEquals(1, dao.templates(person).size)
+        assertEquals("MANUAL_CORRECTION", dao.templates(target).single().source)
+    }
+
+    @Test fun damagedAssetDoesNotInstall() = runBlocking {
+        val model = LocalTranscriptionModel(files.root, this, true) { byteArrayOf(1).inputStream() }
+        assertEquals(ModelState.Missing, model.state.first { it != ModelState.Checking })
+        model.download()
+        assertTrue(model.state.first { it != ModelState.Installing } is ModelState.Failed)
+        assertFalse(hasSpeakerFiles(model.directory))
+    }
+
     @Test fun speakerEditsSurviveRetranscriptionAndDeleteWithRecording() = runBlocking {
         val tasks = SpeakerTasks(db, TranscriptionExecutions(), Mutex(), this, files.root,
             LocalTranscriptionModel(files.root, this, true)) {}

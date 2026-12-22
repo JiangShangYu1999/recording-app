@@ -26,7 +26,8 @@ internal sealed interface ModelState {
     data class Failed(val message: String) : ModelState
 }
 
-internal class LocalTranscriptionModel(filesDir: File, private val scope: CoroutineScope, val speakers: Boolean = false) {
+internal class LocalTranscriptionModel(filesDir: File, private val scope: CoroutineScope, val speakers: Boolean = false,
+    private val asset: ((String) -> java.io.InputStream)? = null) {
     private val models = File(filesDir, "models")
     val directory = File(models, if (speakers) "speakers-v1" else "sense-voice-int8")
     private val mutableState = MutableStateFlow<ModelState>(ModelState.Checking)
@@ -42,7 +43,7 @@ internal class LocalTranscriptionModel(filesDir: File, private val scope: Corout
     fun download() {
         val current = state.value
         if (current !is ModelState.Failed && current != ModelState.Missing) return
-        if (!mutableState.compareAndSet(current, ModelState.Downloading(0, null))) return
+        if (!mutableState.compareAndSet(current, if (speakers) ModelState.Installing else ModelState.Downloading(0, null))) return
         scope.launch {
             var stage: File? = null
             try {
@@ -53,12 +54,21 @@ internal class LocalTranscriptionModel(filesDir: File, private val scope: Corout
                 val archive = File(stage, "download")
                 val extracted = File(stage, "model").apply { check(mkdir()) }
                 if (speakers) {
-                    downloadArchive(archive, SEG_URL, SEG_SIZE, SEG_HASH)
-                    downloadArchive(File(extracted, "camp.onnx"), CAMP_URL, CAMP_SIZE, CAMP_HASH, SEG_SIZE)
-                    mutableState.value = ModelState.Installing
+                    for ((name, length, hash) in speakerAssets) {
+                        val target = if (name.endsWith(".bz2")) archive else File(extracted, name)
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        val bytes = requireNotNull(asset)("models/speakers-v1/$name").use { input ->
+                            java.security.DigestInputStream(input, digest).use { stream ->
+                                target.outputStream().use { stream.copyTo(it) }
+                            }
+                        }
+                        verifyModelDownload(bytes, digest.digest(), length, hash)
+                    }
                     extractModelArchive(archive, extracted, speakers = true)
                 } else {
-                    downloadArchive(archive, ARCHIVE_URL, ARCHIVE_SIZE, ARCHIVE_SHA256)
+                    withModelFallback { source ->
+                        downloadArchive(archive, source, ARCHIVE_SIZE, ARCHIVE_SHA256)
+                    }
                     mutableState.value = ModelState.Installing
                     extractModelArchive(archive, extracted)
                 }
@@ -74,7 +84,7 @@ internal class LocalTranscriptionModel(filesDir: File, private val scope: Corout
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: ModelArchiveMismatch) {
-                mutableState.value = ModelState.Failed("模型文件校验失败，请重新下载。")
+                mutableState.value = ModelState.Failed(if (speakers) "内置模型校验失败，请检查安装包。" else "模型文件校验失败，请重新下载。")
             } catch (_: Exception) {
                 mutableState.value = ModelState.Failed(
                     if (state.value == ModelState.Installing) "模型安装失败，请检查剩余空间后重试。"
@@ -88,7 +98,7 @@ internal class LocalTranscriptionModel(filesDir: File, private val scope: Corout
         }
     }
 
-    private suspend fun downloadArchive(file: File, url: String, size: Long, hash: String, offset: Long = 0) {
+    private suspend fun downloadArchive(file: File, url: String, size: Long, hash: String) {
         val connection = openModelConnection(url)
         try {
             val responseSize = connection.contentLengthLong.takeIf { it > 0 }
@@ -108,8 +118,7 @@ internal class LocalTranscriptionModel(filesDir: File, private val scope: Corout
                         output.write(buffer, 0, count)
                         digest.update(buffer, 0, count)
                         if (received >= nextUpdate) {
-                            mutableState.value = ModelState.Downloading(offset + received,
-                                if (speakers) SEG_SIZE + CAMP_SIZE else responseSize)
+                            mutableState.value = ModelState.Downloading(received, responseSize)
                             nextUpdate = received + 256 * 1024
                         }
                     }
@@ -124,7 +133,7 @@ internal class LocalTranscriptionModel(filesDir: File, private val scope: Corout
     private fun openModelConnection(source: String): HttpsURLConnection {
         var url = URL(source)
         repeat(5) {
-            check(url.protocol == "https" && url.host in MODEL_HOSTS && url.userInfo == null)
+            if (!allowedModelUrl(url, source == modelSources.first(), it == 0)) throw IOException("Invalid model host")
             val connection = (url.openConnection() as HttpsURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
@@ -147,11 +156,36 @@ internal class LocalTranscriptionModel(filesDir: File, private val scope: Corout
 
     companion object {
         internal const val ARCHIVE_FOLDER = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
-        private const val ARCHIVE_URL =
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$ARCHIVE_FOLDER.tar.bz2"
         private const val ARCHIVE_SIZE = 163_002_883L
         private const val ARCHIVE_SHA256 = "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e"
-        private val MODEL_HOSTS = setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
+    }
+}
+
+internal val modelSources = listOf(
+    "https://www.modelscope.cn/models/JiangShangYu/recording-app-models/resolve/master/",
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+).map { it + LocalTranscriptionModel.ARCHIVE_FOLDER + ".tar.bz2" }
+
+internal fun allowedModelUrl(url: URL, domestic: Boolean, initial: Boolean): Boolean {
+    if (url.protocol != "https" || url.userInfo != null) return false
+    val host = url.host
+    return when {
+        !domestic -> host in setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
+        initial -> host == "www.modelscope.cn"
+        else -> host == "modelscope.cn" || host.endsWith(".modelscope.cn")
+    }
+}
+
+internal suspend fun withModelFallback(fetch: suspend (String) -> Unit) {
+    try {
+        fetch(modelSources.first())
+    } catch (first: IOException) {
+        currentCoroutineContext().ensureActive()
+        try {
+            fetch(modelSources.last())
+        } catch (second: IOException) {
+            throw if (first is ModelArchiveMismatch) first else second
+        }
     }
 }
 
@@ -171,14 +205,16 @@ internal fun verifyModelDownload(bytes: Long, digest: ByteArray, expectedBytes: 
     }
 }
 
-private const val RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 private const val SEG_FOLDER = "sherpa-onnx-pyannote-segmentation-3-0"
-private const val SEG_URL = "$RELEASE/speaker-segmentation-models/$SEG_FOLDER.tar.bz2"
 private const val SEG_SIZE = 6958444L
 private const val SEG_HASH = "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488"
-private const val CAMP_URL = "$RELEASE/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 private const val CAMP_SIZE = 28281139L
 private const val CAMP_HASH = "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25"
+internal val speakerAssets = listOf(
+    Triple("$SEG_FOLDER.tar.bz2", SEG_SIZE, SEG_HASH),
+    Triple("camp.onnx", CAMP_SIZE, CAMP_HASH),
+    Triple("LICENSE-campplus.txt", 11358L, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30")
+)
 private val requiredModelFiles = setOf("model.int8.onnx", "tokens.txt", "LICENSE")
 
 internal fun hasSpeakerFiles(directory: File) = File(directory, "camp.onnx").length() == CAMP_SIZE &&
