@@ -22,6 +22,47 @@ class RecordingRulesTest {
     private val yesterday = now - 86400000
     private fun clip(time: Long, duration: Long) = RecordingEntity(time, "", "", "", "", duration, 1, time, time, "Saved", "")
 
+    @Test fun quickStartOnlyForEmptyIdleSession() {
+        val file = java.io.File("123.m4a")
+        val blocked = Stage.entries.filter { it != Stage.Idle }.map { Session(it) } + listOf(
+            Session(file = file), Session(Stage.Failed, file = file), Session(result = clip(1, 2)),
+            Session(recovering = true), Session(deleting = true), Session(lowSpace = true)
+        )
+        val request = QuickStart<String>()
+        for (state in blocked) {
+            request.request("page", state)
+            assertFalse(request.consume("page", Session()))
+            request.request("page", Session())
+            assertFalse(request.consume("page", state))
+            assertFalse(request.consume("page", Session()))
+        }
+    }
+
+    @Test fun quickStartBoundToOneVisitAndConsumedOnce() {
+        val request = QuickStart<String>()
+        assertFalse(request.consume("notification", Session()))
+        request.request("bottom", Session())
+        assertFalse(request.consume("other", Session()))
+        assertTrue(request.consume("bottom", Session()))
+        assertFalse(request.consume("bottom", Session()))
+    }
+
+    @Test fun permissionResultOnlyHandlesOutstandingRequest() {
+        val waiting = Session().startRecording(granted = false)
+        assertEquals(Stage.RequestingPermission, waiting.stage)
+        val started = waiting.startRecording(granted = true, permissionResult = true)
+        assertEquals(Stage.Starting, started.stage)
+        assertEquals(started, Session().startRecording(granted = true))
+        val denied = waiting.startRecording(granted = false, permissionResult = true)
+        assertTrue(denied.permissionIssue)
+        assertEquals(Stage.Failed, denied.stage)
+        for (state in listOf(started, denied, Session(), Session(Stage.Recording), Session(Stage.Paused),
+            Session(Stage.RecoverableInterrupted, file = java.io.File("123.m4a")))) {
+            assertSame(state, state.startRecording(true, permissionResult = true))
+            assertSame(state, state.startRecording(false, permissionResult = true))
+        }
+    }
+
     @Test fun scanWaitsUntilSavedResultDismissed() {
         val saved = Session(Stage.Saved, result = clip(1, 2), recovering = true)
         assertSame(saved, saved.beginScan())

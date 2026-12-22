@@ -16,6 +16,33 @@ fun defaultTitle(created: Long, now: Long = System.currentTimeMillis()): String 
     return time.format(if (time.toLocalDate() == localTime(now).toLocalDate()) shortTitle else datedTitle)
 }
 
+internal class QuickStart<T : Any> {
+    private var pending: T? = null
+
+    private fun Session.ready() = stage == Stage.Idle && file == null && result == null &&
+        !recovering && !deleting && !lowSpace
+
+    fun request(page: T, session: Session) {
+        pending = page.takeIf { session.ready() }
+    }
+
+    fun consume(page: T, session: Session): Boolean {
+        if (pending !== page) return false
+        pending = null
+        return session.ready()
+    }
+}
+
+internal fun Session.startRecording(granted: Boolean, permissionResult: Boolean = false): Session {
+    if (file != null || result != null || recovering || deleting) return this
+    if (permissionResult) {
+        if (stage != Stage.RequestingPermission) return this
+        if (!granted) return Session(Stage.Failed, permissionIssue = true,
+            message = "需要麦克风权限才能录音，请允许访问麦克风。")
+    } else if (stage != Stage.Idle && stage != Stage.Failed) return this
+    return Session(if (granted) Stage.Starting else Stage.RequestingPermission)
+}
+
 data class Today(val count: Int, val durationMs: Long)
 
 fun todayStats(items: List<RecordingEntity>, now: Long): Today {

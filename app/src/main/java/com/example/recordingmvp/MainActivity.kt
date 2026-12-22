@@ -31,6 +31,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.compose.*
 import androidx.navigation.NavType
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.navArgument
 import kotlinx.coroutines.flow.update
 
@@ -43,6 +44,7 @@ class MainActivity : ComponentActivity() {
     private val model by viewModels<RecorderViewModel>()
     private val profiles by viewModels<ProfileModel>()
     private var openRecorder by mutableStateOf(false)
+    private val quickStart = QuickStart<NavBackStackEntry>()
 
     override fun onResume() {
         super.onResume()
@@ -96,8 +98,10 @@ class MainActivity : ComponentActivity() {
                             listOf("设置", "帮助与反馈", "隐私政策", "用户协议", "关于我们", TRANSCRIPTION_MODEL_PAGE).forEach { page ->
                                 composable(page) { SettingsPage(page, { nav.popBackStack() }, ::go, model.store.localModel) }
                             }
-                            composable("录音") {
-                                RecorderScreen(session, ::go) { id ->
+                            composable("录音") { page ->
+                                RecorderScreen(session, ::go, {
+                                    quickStart.consume(page, model.store.session.value) && nav.currentBackStackEntry === page
+                                }) { id ->
                                     model.store.leaveSaved()
                                     nav.navigate(detailRoute(id)) { popUpTo("录音") { inclusive = true } }
                                 }
@@ -142,7 +146,12 @@ class MainActivity : ComponentActivity() {
                         }
                         ManagementDialogs(model, items)
                         if (current == "首页" || current == "人物")
-                            Navigation(current, session.stage == Stage.Recording, ::go)
+                            Navigation(current, session.stage == Stage.Recording) { route ->
+                                if (nav.currentBackStackEntry !== entry) return@Navigation
+                                val before = model.store.session.value
+                                go(route)
+                                if (route == "录音") nav.currentBackStackEntry?.let { quickStart.request(it, before) }
+                            }
                     }
                 }
             }
@@ -150,11 +159,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun command(action: String) {
-        val store = model.store
         val intent = Intent(this, MicService::class.java).setAction(action)
         if (action == "start") {
-            if (store.session.value.file != null || store.session.value.stage !in listOf(Stage.Idle, Stage.RequestingPermission, Stage.Failed)) return
-            store.session.value = Session(Stage.Starting)
+            val store = model.store
             try { startForegroundService(intent) }
             catch (_: SecurityException) { store.session.value = microphoneFailure() }
             catch (_: Exception) { store.session.value = Session(Stage.Failed, message = "请回到应用后重新开始录音") }
@@ -162,11 +169,17 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun RecorderScreen(s: Session, go: (String) -> Unit, view: (Long) -> Unit) {
+    private fun RecorderScreen(s: Session, go: (String) -> Unit, consumeQuickStart: () -> Boolean, view: (Long) -> Unit) {
         val store = model.store
+        fun begin(permissionResult: Boolean): Boolean {
+            val previous = store.session.value
+            val next = previous.startRecording(checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED, permissionResult)
+            if (next === previous || !store.session.compareAndSet(previous, next)) return false
+            if (next.stage == Stage.Starting) command("start")
+            return next.stage == Stage.RequestingPermission
+        }
         val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-            if (checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED) command("start")
-            else store.session.value = Session(Stage.Failed, permissionIssue = true, message = "需要麦克风权限才能录音，请允许访问麦克风。")
+            begin(permissionResult = true)
         }
         var denied by remember { mutableStateOf(checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED) }
         LifecycleResumeEffect(Unit) {
@@ -174,11 +187,12 @@ class MainActivity : ComponentActivity() {
             onPauseOrDispose { }
         }
         fun start() {
-            if (checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED) command("start")
-            else {
-                store.session.value = Session(Stage.RequestingPermission)
+            if (begin(permissionResult = false)) {
                 permission.launch(if (Build.VERSION.SDK_INT >= 33) arrayOf(RECORD_AUDIO, POST_NOTIFICATIONS) else arrayOf(RECORD_AUDIO))
             }
+        }
+        LaunchedEffect(Unit) {
+            if (consumeQuickStart()) start()
         }
         fun settings(storage: Boolean) {
             val intent = if (storage) Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
