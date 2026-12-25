@@ -99,7 +99,8 @@ class MainActivity : ComponentActivity() {
                             composable("首页") { page ->
                                 Home(items, session, ::go, ::open, ::detail, profiles, avatarFocus, { newRecording(page) }) { drawer = true }
                             }
-                            composable("人物") { page -> PeoplePage(model.store.speakers.memory.people, ::detail) { newRecording(page) } }
+                            composable("人物") { page -> PeoplePage(model.store.speakers.memory.people,
+                                { id, hit -> go(detailRoute(id, hit)) }) { newRecording(page) } }
                             composable("个人资料") { ProfileScreen(profiles) { nav.popBackStack() } }
                             listOf("设置", "帮助与反馈", "隐私政策", "用户协议", "关于我们", TRANSCRIPTION_MODEL_PAGE, SPEAKER_MODEL_PAGE).forEach { page ->
                                 composable(page) { SettingsPage(page, { nav.popBackStack() }, ::go, model.store) }
@@ -119,7 +120,8 @@ class MainActivity : ComponentActivity() {
                             )) { page ->
                                 val args = requireNotNull(page.arguments)
                                 val fromSearch = nav.previousBackStackEntry?.destination?.route == "搜索"
-                                val target = if (fromSearch && args.getLong("startMs") >= 0)
+                                val target = if ((fromSearch || nav.previousBackStackEntry?.destination?.route == "人物") &&
+                                    args.getLong("startMs") >= 0)
                                     SearchTarget(args.getLong("segmentId"), args.getLong("startMs")) else null
                                 DetailScreen(args.getLong("id"), model.store.library,
                                     model.store, session.stage, ::open, { go("AI 助手") },
@@ -257,8 +259,16 @@ class MainActivity : ComponentActivity() {
                 Wave(266, if (recording) red else Color(0xFF929889), s.levels)
             }
             Column(Modifier.fillMaxWidth().panel().padding(18.dp)) {
-                Text("转写", fontWeight = FontWeight.Bold)
-                Text("转写还未生成", Modifier.padding(top = 8.dp), color = muted)
+                var auto by remember { mutableStateOf(store.autoTranscript) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("保存后自动转写", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                    Switch(auto, { auto = it; store.autoTranscript = it })
+                }
+                if (auto) {
+                    val modelState by store.localModel.state.collectAsStateWithLifecycle()
+                    if (modelState == ModelState.Ready) LanguageSelector(store)
+                    else Text("请先在设置中准备本地转写模型。录音仍会保存。", color = muted)
+                }
             }
             if (s.message.isNotBlank()) Text(s.message, Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }, color = red)
             if (s.permissionIssue || (denied && (s.stage == Stage.Failed || s.recovering))) {

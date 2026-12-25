@@ -19,7 +19,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
-internal class LocalSpeechTranscriber(private val modelDirectory: File) : SpeechTranscriber {
+internal class LocalSpeechTranscriber(
+    private val modelDirectory: File,
+    private val assets: android.content.res.AssetManager
+) : SpeechTranscriber {
     override suspend fun transcribe(request: TranscriptionRequest): TranscriptionOutcome = withContext(Dispatchers.IO) {
         val unavailable = TranscriptionOutcome.Failure(TranscriptionError.ENGINE_UNAVAILABLE, retryable = true)
         if (!hasModelFiles(modelDirectory)) return@withContext unavailable
@@ -44,20 +47,26 @@ internal class LocalSpeechTranscriber(private val modelDirectory: File) : Speech
         } catch (_: Exception) {
             return@withContext unavailable
         }
+        var denoiser: com.k2fsa.sherpa.onnx.OfflineSpeechDenoiser? = null
         try {
+            if (request.reduceNoise) denoiser = tryDenoise { openDenoiser(assets) }
             val segments = mutableListOf<TranscriptionSegmentDraft>()
             decodeAudio(audio) { samples, startMs, endMs ->
                 ensureActive()
                 val stream = recognizer.createStream()
-                val text = try {
-                    stream.acceptWaveform(samples, ASR_RATE)
+                val result = try {
+                    val input = if (request.reduceNoise) enhanceSpeech(samples, denoiser) else samples
+                    ensureActive()
+                    stream.acceptWaveform(input, ASR_RATE)
                     recognizer.decode(stream)
                     ensureActive()
-                    recognizer.getResult(stream).text.trim()
+                    recognizer.getResult(stream)
                 } finally {
                     stream.release()
                 }
-                segments.appendSpeech(startMs, endMs, text)
+                val text = result.text.trim()
+                val words = alignWords(text, result.tokens, result.timestamps, startMs, endMs)
+                segments.appendSpeech(startMs, endMs, text, words.encodeTimes())
             }
             TranscriptionOutcome.Success(segments)
         } catch (cancel: CancellationException) {
@@ -69,7 +78,7 @@ internal class LocalSpeechTranscriber(private val modelDirectory: File) : Speech
         } catch (_: Exception) {
             TranscriptionOutcome.Failure(TranscriptionError.TRANSCRIPTION_FAILED, retryable = true)
         } finally {
-            recognizer.release()
+            try { denoiser?.release() } finally { recognizer.release() }
         }
     }
 }

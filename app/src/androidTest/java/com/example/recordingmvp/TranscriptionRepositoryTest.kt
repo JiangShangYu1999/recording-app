@@ -59,6 +59,41 @@ class TranscriptionRepositoryTest {
     @After
     fun tearDown() = db.close()
 
+    @Test fun onlyNewNormalSaveTriggersTranscription() = runBlocking {
+        val submitted = mutableListOf<Long>()
+        val lifecycle = RecordingLifecycle(files.root, db.recordings(), db.library(), {}, TranscriptionExecutions()) {
+            submitted.add(it)
+        }
+        suspend fun save(id: Long, recovery: Boolean) {
+            val file = File(files.root, "$id.m4a")
+            if (!file.exists()) InstrumentationRegistry.getInstrumentation().targetContext.assets.open("nature.wav")
+                .use { input -> file.outputStream().use { input.copyTo(it) } }
+            val done = CompletableDeferred<Unit>()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                lifecycle.session.value = Session(if (recovery) Stage.RecoverableInterrupted else Stage.Recording,
+                    file = file, recovering = recovery)
+                lifecycle.finalizeFile(file) { done.complete(Unit) }
+            }
+            withTimeout(10000) { done.await() }
+            assertEquals(Stage.Saved, lifecycle.session.value.stage)
+        }
+        save(1005, false)
+        save(1005, false)
+        save(1006, true)
+        assertEquals(listOf(1005L), submitted)
+    }
+
+    @Test fun fillOnlyMissingTimesOnUnchangedText() = runBlocking {
+        assertTrue(coordinator { success }.runRequestedJob(recording.id, null))
+        val line = repository.watchSuccessfulSegments(recording.id).first().first()
+        val dao = db.transcription()
+        assertEquals(0, dao.fillTimes(line.id, line.jobId, "已改", "0,1,1"))
+        assertEquals(0, dao.fillTimes(line.id, line.jobId + 1, line.text, "0,1,1"))
+        assertEquals(1, dao.fillTimes(line.id, line.jobId, line.text, "0,1,1"))
+        assertEquals(0, dao.fillTimes(line.id, line.jobId, line.text, "0,1,2"))
+        assertEquals(line.copy(timings = "0,1,1"), repository.watchSuccessfulSegments(recording.id).first().first())
+    }
+
     @Test fun explicitRetrySkipsBackoffWithoutOpeningAnotherActiveChain() = runBlocking {
         val original = start()
         assertTrue(repository.fail(original, failure, 3))
@@ -95,9 +130,24 @@ class TranscriptionRepositoryTest {
         assertEquals(AiJobStatus.FAILED.name, failed.status)
         val retry = coordinator { request ->
             assertEquals("auto", request.language.code)
+            assertTrue(request.reduceNoise)
             success
         }
         assertTrue(retry.runRequestedJob(recording.id, failed.id, SpeechLanguage.Auto))
+    }
+
+    @Test fun requestedTranscriptionDefaultsToDenoiseAndAllowsOptOutOnRetry() = runBlocking {
+        val first = coordinator { request ->
+            assertTrue(request.reduceNoise)
+            failure
+        }
+        assertFalse(first.runRequestedJob(recording.id, null))
+        val failed = requireNotNull(repository.watchLatest(recording.id).first())
+        val retry = coordinator { request ->
+            assertFalse(request.reduceNoise)
+            success
+        }
+        assertTrue(retry.runRequestedJob(recording.id, failed.id, reduceNoise = false))
     }
 
     @Test fun emptyOrRejectedTranscriptNeverEnablesSeparation() = runBlocking {
@@ -123,8 +173,26 @@ class TranscriptionRepositoryTest {
         assertTrue(withTimeout(10_000) { worker.await() })
     }
 
+    @Test fun bundledGtcrnReducesRumbleAndKeepsPartialFinalFrame() {
+        val engine = openDenoiser(InstrumentationRegistry.getInstrumentation().targetContext.assets)
+        try {
+            for (length in listOf(32013, 116408, 192000)) {
+                val original = FloatArray(length) { (.12 * kotlin.math.sin(it * .01178)).toFloat() }
+                val input = original.copyOf()
+                val output = enhanceSpeech(input, engine)
+                assertArrayEquals(original, input, 0f)
+                assertEquals(length, output.size)
+                assertTrue(output.all { it.isFinite() })
+                assertFalse(output.contentEquals(reduceRumble(input)))
+                assertTrue(output.sumOf { it.toDouble() * it } < input.sumOf { it.toDouble() * it })
+            }
+        } finally {
+            engine.release()
+        }
+    }
+
     @Test fun localTranscriberReportsMissingModelWithoutLoadingNativeCode() = runBlocking {
-        val transcriber = LocalSpeechTranscriber(files.root)
+        val transcriber = LocalSpeechTranscriber(files.root, InstrumentationRegistry.getInstrumentation().targetContext.assets)
         val outcome = transcriber.transcribe(TranscriptionRequest(
             1, recording.id, recording.fileName, recording.path, recording.mime, recording.durationMs
         ))
@@ -711,6 +779,43 @@ class TranscriptionRepositoryTest {
         assertTrue(repository.retry(first.jobId, 30_005))
     }
 
+    @Test fun profilesMergeSearchAndDeleteOnlyChosenSample() = runBlocking {
+        val dao = db.people()
+        val from = dao.create(Person(name = "旧", createdAt = 1, updatedAt = 2))
+        val to = dao.create(Person(name = "新", createdAt = 1, updatedAt = 2))
+        assertEquals(1, dao.edit(to, "目标", "同学", "学校", 1, "FOCUS", 9))
+        dao.link(SpeakerPersonMatch(1001, 1, from, "MANUAL", null, 1))
+        val turn = SpeakerTurn(1001, 0, 3000, 1)
+        db.speakers().insert(listOf(turn))
+        dao.add(VoiceSample(turn, floatArrayOf(1f)).template(from, false, 1))
+        val engine = coordinator { request ->
+            assertTrue(request.reduceNoise)
+            success
+        }
+        assertTrue(engine.runRequestedJob(1001, null, reduceNoise = true))
+        dao.merge(from, to)
+        val row = dao.list().first().single()
+        assertEquals("目标", row.name)
+        assertEquals("同学", row.note)
+        assertEquals("学校", row.tags)
+        assertEquals(1, row.color)
+        assertEquals("FOCUS", dao.matches(1001).first().single().preference)
+        assertEquals(1, row.recordings)
+        val hit = dao.lines(to, searchPattern("第二句")).first().single()
+        assertEquals(10L, hit.startMs)
+        assertEquals(hit.speaker, hit.turns.speakerAt(hit.startMs, hit.endMs))
+        db.speakers().correct(1001, 10, 20, 2)
+        val corrected = dao.lines(to, searchPattern("第二句")).first().single()
+        assertNotEquals(corrected.speaker, corrected.turns.speakerAt(10, 20))
+        val sample = dao.samples(to).first().single()
+        assertEquals(0, dao.removeSample(from, sample.id))
+        assertEquals(1, dao.removeSample(to, sample.id))
+        assertEquals(0, dao.list().first().single().samples)
+        assertEquals(to, dao.match(1001, 1)?.personId)
+        assertEquals(2, rowCount("TranscriptSegmentEntity"))
+        assertTrue(File(recording.path).isFile)
+    }
+
     @Test fun personLifecycleAndIndependentCascades() = runBlocking {
         val dao = db.people()
         val memory = VoiceMemory(db, files.root, LocalTranscriptionModel(files.root, this, true), Mutex())
@@ -821,7 +926,7 @@ class TranscriptionRepositoryTest {
 
     @Test fun speakerEditsSurviveRetranscriptionAndDeleteWithRecording() = runBlocking {
         val tasks = SpeakerTasks(db, TranscriptionExecutions(), Mutex(), this, files.root,
-            LocalTranscriptionModel(files.root, this, true)) {}
+            LocalTranscriptionModel(files.root, this, true), InstrumentationRegistry.getInstrumentation().targetContext.assets) {}
         assertNull(tasks.claim(1001))
         assertTrue(repository.complete(start(), success, 3))
         val job = requireNotNull(tasks.claim(1001))
@@ -848,7 +953,7 @@ class TranscriptionRepositoryTest {
     @Test fun interruptedCancelledAndDeletedSpeakerAttemptsCannotPublish() = runBlocking {
         val executions = TranscriptionExecutions()
         val tasks = SpeakerTasks(db, executions, Mutex(), this, files.root,
-            LocalTranscriptionModel(files.root, this, true)) {}
+            LocalTranscriptionModel(files.root, this, true), InstrumentationRegistry.getInstrumentation().targetContext.assets) {}
         assertTrue(repository.complete(start(), success, 3))
         val turns = listOf(SpeakerTurn(1001, 0, 20, 1))
         val interrupted = requireNotNull(tasks.claim(1001))

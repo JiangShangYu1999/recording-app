@@ -85,6 +85,43 @@ class RecordingMigrationTest {
         }
     }
 
+    @Test fun v7KeepsOldTextAndManualSpeakerCorrections() {
+        helper.createDatabase(databaseName, 6).use { db ->
+            db.execSQL("""INSERT INTO RecordingEntity VALUES
+                (1,'旧标题','1.m4a','/test/1.m4a','audio/mp4',3000,123,1,2,'Saved','mic',NULL,1)""")
+            db.execSQL("""INSERT INTO AiJobEntity
+                (id,recordingId,type,status,attemptCount,maxAttempts,createdAt,updatedAt,startedAt,finishedAt)
+                VALUES (2,1,'TRANSCRIPTION','SUCCEEDED',2,3,11,15,12,15)""")
+            db.execSQL("INSERT INTO TranscriptSegmentEntity VALUES (3,2,0,100,2100,'旧稿',15)")
+            db.execSQL("INSERT INTO SpeakerTurn VALUES(1,100,2100,1,1)")
+            db.execSQL("INSERT INTO SpeakerName VALUES(1,1,'小张')")
+        }
+        helper.runMigrationsAndValidate(databaseName, 7, true, MIGRATION_6_7).use { db ->
+            db.query("""SELECT * FROM TranscriptSegmentEntity s JOIN AiJobEntity j ON s.jobId=j.id
+                JOIN SpeakerTurn t ON t.recordingId=j.recordingId JOIN SpeakerName n ON n.recordingId=t.recordingId
+                WHERE s.text='旧稿' AND s.timings='' AND t.manual=1 AND n.name='小张'""").use { assertEquals(1,it.count) }
+            db.query("PRAGMA foreign_key_check").use { assertEquals(0,it.count) }
+        }
+    }
+
+    @Test fun v6PreservesProfilesLinksAndSampleBytes() {
+        helper.createDatabase(databaseName, 5).use { db ->
+            db.execSQL("""INSERT INTO RecordingEntity VALUES
+                (1,'旧标题','1.m4a','/test/1.m4a','audio/mp4',3000,123,1,2,'Saved','mic',NULL,1)""")
+            db.execSQL("INSERT INTO Person VALUES(2,'小张',1,2)")
+            db.execSQL("INSERT INTO SpeakerPersonMatch VALUES(1,1,2,'MANUAL',NULL,2)")
+            db.execSQL("INSERT INTO PersonVoiceprint VALUES(3,2,1,1,0,3000,X'0000803F',1,'camp','MANUAL_NAME',2)")
+        }
+        helper.runMigrationsAndValidate(databaseName, 6, true, MIGRATION_5_6).use { db ->
+            db.query("""SELECT * FROM Person p JOIN SpeakerPersonMatch m ON p.id=m.personId
+                JOIN PersonVoiceprint v ON v.personId=p.id JOIN RecordingEntity r ON r.id=v.recordingId
+                WHERE p.name='小张' AND p.note='' AND p.tags='' AND p.color=0 AND p.preference='NORMAL'
+                AND m.matchSource='MANUAL' AND r.path='/test/1.m4a' AND hex(v.vector)='0000803F'""")
+                .use { assertEquals(1, it.count) }
+            db.query("PRAGMA foreign_key_check").use { assertEquals(0, it.count) }
+        }
+    }
+
     private fun verifyMigration(error: String?, from: Int = 1, to: Int = 2) {
         val legacy = RecordingEntity(
             id = 1001L, title = "迁移验证录音", fileName = "1001.m4a",

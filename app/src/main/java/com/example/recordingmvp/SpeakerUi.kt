@@ -52,7 +52,7 @@ internal fun SpeakerEditor(id: Long, segment: TranscriptSegmentEntity, detail: S
         scope.launch {
             try {
                 if (!action()) android.widget.Toast.makeText(context,
-                    "已保存修改。声纹样本暂不可用，可稍后通过纠正补充。", android.widget.Toast.LENGTH_LONG).show()
+                    "已保存修改。没有新增有效样本，请换一段清晰、未重复的录音。", android.widget.Toast.LENGTH_LONG).show()
                 close()
             } catch (cancel: CancellationException) {
                 throw cancel

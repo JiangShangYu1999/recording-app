@@ -49,8 +49,16 @@ internal data class TranscriptSegmentEntity(
     val startMs: Long,
     val endMs: Long,
     val text: String,
-    val createdAt: Long
+    val createdAt: Long,
+    @ColumnInfo(defaultValue = "''") val timings: String = ""
 )
+
+internal val MIGRATION_6_7 = object : Migration(6, 7) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE TranscriptSegmentEntity ADD COLUMN timings TEXT NOT NULL DEFAULT ''")
+        db.query("PRAGMA foreign_key_check").use { check(!it.moveToFirst()) }
+    }
+}
 
 internal val MIGRATION_2_3 = object : Migration(2, 3) {
     override fun migrate(db: SupportSQLiteDatabase) {
@@ -87,6 +95,9 @@ private const val LATEST_JOB_QUERY = """
 
 @Dao
 internal interface TranscriptionDao {
+    @Query("UPDATE TranscriptSegmentEntity SET timings=:times WHERE id=:id AND jobId=:job AND timings='' AND text=:text")
+    suspend fun fillTimes(id: Long, job: Long, text: String, times: String): Int
+
     @Query("SELECT EXISTS(SELECT 1 FROM RecordingEntity WHERE id = :id)")
     suspend fun recordingExists(id: Long): Boolean
 

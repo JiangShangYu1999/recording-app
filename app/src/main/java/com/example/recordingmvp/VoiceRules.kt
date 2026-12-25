@@ -9,25 +9,62 @@ internal const val MAX_TEMPLATES = 30
 private const val MIN_WINDOW = 1500L
 private const val MAX_WINDOW = 4000L
 
-internal fun windows(turns: List<SpeakerTurn>, speaker: Int): List<SpeakerTurn> {
+internal fun windows(turns: List<SpeakerTurn>, speaker: Int, used: List<PersonVoiceprint> = emptyList(),
+                     limit: Int = 4): List<SpeakerTurn> {
     if (speaker !in 1..3) return emptyList()
+    val blocked = turns.filter { it.speaker != speaker }.sortedBy { it.startMs }
     val chosen = mutableListOf<SpeakerTurn>()
+    // Keep usable speech on either side of interruptions. Never include the overlap itself.
     for (turn in turns.filter { it.speaker == speaker }.sortedByDescending { it.endMs - it.startMs }) {
         var start = turn.startMs
-        while (turn.endMs - start >= MIN_WINDOW) {
-            val remaining = turn.endMs - start
-            val end = start + if (remaining in (MAX_WINDOW + 1) until MAX_WINDOW + MIN_WINDOW)
-                remaining / 2 else minOf(MAX_WINDOW, remaining)
-            if (turns.none { it.speaker != speaker && it.startMs < end && it.endMs > start } &&
-                chosen.none { it.startMs < end && it.endMs > start }) {
-                chosen.add(turn.copy(startMs = start, endMs = end))
-                if (chosen.size == 4) return chosen
+        fun collect(until: Long) {
+            while (until - start >= MIN_WINDOW && chosen.size < limit) {
+                val remaining = until - start
+                val end = start + if (remaining in (MAX_WINDOW + 1) until MAX_WINDOW + MIN_WINDOW)
+                    remaining / 2 else minOf(MAX_WINDOW, remaining)
+                if (used.none { it.recordingId == turn.recordingId && it.startMs < end && it.endMs > start } &&
+                    chosen.none { it.startMs < end && it.endMs > start }) {
+                    chosen.add(turn.copy(startMs = start, endMs = end))
+                }
+                start = end
             }
-            start = end
         }
+        for (other in blocked) {
+            if (other.startMs >= turn.endMs || chosen.size == limit) break
+            if (other.endMs <= start) continue
+            collect(other.startMs)
+            start = other.endMs
+        }
+        collect(turn.endMs)
+        if (chosen.size == limit) break
     }
     return chosen
 }
+
+// Rank a bounded set before calling CAM++. A 20 ms frame counts once even for a loud transient.
+internal fun sampleQuality(pcm: FloatArray): Int {
+    val threshold = (pcm.maxOfOrNull { kotlin.math.abs(it) } ?: return 0).times(.1f).coerceIn(.004f, .01f)
+    var active = 0
+    var clipped = 0
+    for (offset in pcm.indices step 320) {
+        var peak = 0f
+        for (i in offset until minOf(offset + 320, pcm.size)) {
+            val level = kotlin.math.abs(pcm[i])
+            if (!level.isFinite()) return 0
+            if (level >= .995f) clipped++
+            peak = maxOf(peak, level)
+        }
+        if (peak > threshold) active++
+    }
+    if (active < 60 || active * 640 < pcm.size || clipped * 100 > pcm.size) return 0
+    return active * active * 320 / pcm.size
+}
+
+internal fun bestSamples(buffers: Map<SpeakerTurn, FloatArray>): List<SpeakerTurn> =
+    buffers.mapNotNull { (turn, pcm) -> sampleQuality(pcm).takeIf { it > 0 }?.let { turn to it } }
+        .groupBy { it.first.speaker }.values.flatMap { group ->
+            group.sortedByDescending { it.second }.take(4).map { it.first }
+        }
 
 // A corrected sentence supersedes its old cluster. Other manual turns and simultaneous
 // automatic speakers still disqualify the sample.
@@ -58,6 +95,7 @@ internal data class VoiceSample(val turn: SpeakerTurn, val values: FloatArray) {
 
 internal fun excessTemplates(samples: List<PersonVoiceprint>): List<PersonVoiceprint> {
     val ranked = samples.sortedWith(compareByDescending<PersonVoiceprint> { it.modelVersion == VOICE_VERSION }
+        .thenByDescending { it.source == "MANUAL_CORRECTION" }
         .thenByDescending { it.endMs - it.startMs >= 2500 }
         .thenByDescending { it.createdAt }.thenByDescending { it.id })
     val keep = (ranked.distinctBy { it.recordingId } + ranked).distinctBy { it.id }.take(MAX_TEMPLATES)
@@ -79,13 +117,21 @@ internal fun predict(query: List<VoiceSample>, templates: List<PersonVoiceprint>
             val refs = rows.mapNotNull { row ->
                 val vector = FloatArray(row.dimension)
                 ByteBuffer.wrap(row.vector).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(vector)
-                normalized(vector)
-            }
+                normalized(vector)?.let { row to it }
+            }.groupBy { it.first.recordingId }
             if (refs.isEmpty()) return@mapNotNull null
+            // One recording gets one vote. A confirmed correction has the same weight
+            // as the other windows combined within that recording.
             val score = query.map { sample ->
-                refs.map { ref -> ref.indices.sumOf { ref[it].toDouble() * sample.values[it] } }.median()
+                refs.values.map { recording ->
+                    recording.groupBy { it.first.source == "MANUAL_CORRECTION" }.values.map { group ->
+                        group.map { (_, ref) ->
+                            ref.indices.sumOf { ref[it].toDouble() * sample.values[it] }
+                        }.median()
+                    }.average()
+                }.median()
             }.median()
-            Triple(person, score, refs.size)
+            Triple(person, score, refs.values.sumOf { it.size })
         }.sortedByDescending { it.second }
     val (person, best, count) = scores.firstOrNull() ?: return null
     val margin = best - (scores.getOrNull(1)?.second ?: 0.0)
@@ -97,4 +143,3 @@ internal fun predict(query: List<VoiceSample>, templates: List<PersonVoiceprint>
 internal fun speakerLabels(local: List<SpeakerName>, matches: List<NamedMatch>) =
     matches.filter { it.match.matchSource != "CANDIDATE" }.associate { it.match.speaker to it.name } +
         local.associate { it.speaker to it.name }
-

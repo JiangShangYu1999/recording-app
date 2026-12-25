@@ -101,4 +101,3 @@ class VoiceRulesTest {
         assertFalse(ModelState.Missing.speakerInstallUi().text.contains("35 MB"))
     }
 }
-

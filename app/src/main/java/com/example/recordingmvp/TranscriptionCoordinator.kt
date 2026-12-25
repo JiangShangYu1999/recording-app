@@ -29,20 +29,22 @@ internal class TranscriptionCoordinator(
 
     /** True only for newly committed, usable text from this explicit request. */
     suspend fun runRequestedJob(
-        recordingId: Long, expectedJobId: Long?, language: SpeechLanguage = SpeechLanguage.Chinese
+        recordingId: Long, expectedJobId: Long?, language: SpeechLanguage = SpeechLanguage.Chinese,
+        reduceNoise: Boolean = DEFAULT_TRANSCRIPT_DENOISE
     ): Boolean = withContext(Dispatchers.IO) {
         val repository = repositoryAfterStartup()
         val id = repository.requestManual(recordingId, expectedJobId, clock()) ?: return@withContext false
         drain.withLock {
             val job = repository.dueJobs(clock()).firstOrNull { it.id == id && it.status == AiJobStatus.QUEUED.name }
                 ?: return@withLock false
-            val outcome = execute(repository, job, language)
+            val outcome = execute(repository, job, language, reduceNoise)
             outcome is TranscriptionOutcome.Success && outcome.segments.any { it.text.hasSpeechText() }
         }
     }
 
     private suspend fun execute(
-        repository: TranscriptionRepository, job: AiJobEntity, language: SpeechLanguage = SpeechLanguage.Chinese
+        repository: TranscriptionRepository, job: AiJobEntity, language: SpeechLanguage = SpeechLanguage.Chinese,
+        reduceNoise: Boolean = false
     ): TranscriptionOutcome? =
         executions.track(job.recordingId) {
             if (job.status == AiJobStatus.FAILED.name && !repository.retry(job.id, clock())) return@track null
@@ -54,7 +56,7 @@ internal class TranscriptionCoordinator(
                 val outcome = if (recording == null || !readableAudio(recording)) {
                     TranscriptionOutcome.Failure(TranscriptionError.AUDIO_UNAVAILABLE, retryable = false)
                 } else {
-                    transcribe(job.id, recording, language)
+                    transcribe(job.id, recording, language, reduceNoise)
                 }
                 ensureActive()
                 publish(repository, attempt, outcome)
@@ -82,9 +84,9 @@ internal class TranscriptionCoordinator(
         }
     }
 
-    private suspend fun transcribe(jobId: Long, recording: RecordingEntity, language: SpeechLanguage): TranscriptionOutcome = try {
+    private suspend fun transcribe(jobId: Long, recording: RecordingEntity, language: SpeechLanguage, reduceNoise: Boolean): TranscriptionOutcome = try {
         transcriber.transcribe(TranscriptionRequest(
-            jobId, recording.id, recording.fileName, recording.path, recording.mime, recording.durationMs, language
+            jobId, recording.id, recording.fileName, recording.path, recording.mime, recording.durationMs, language, reduceNoise
         ))
     } catch (cancel: CancellationException) {
         throw cancel

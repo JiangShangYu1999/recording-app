@@ -139,6 +139,7 @@ fun Home(items: List<RecordingEntity>, session: Session, go: (String) -> Unit, o
             }
             Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("最近录音", Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 22.sp)
+                TextButton({ detail(demoRecording.id) }) { Text("试听示例") }
                 TextButton({ go("全部录音") }) {
                     Text("全部 ${items.size} 段", color = muted, fontSize = 12.sp)
                 }

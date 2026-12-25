@@ -14,8 +14,8 @@ internal enum class SpeechLanguage(val code: String, val label: String) {
 
 internal fun String.hasSpeechText() = codePoints().anyMatch { Character.isLetterOrDigit(it) }
 
-internal fun MutableList<TranscriptionSegmentDraft>.appendSpeech(start: Long, end: Long, text: String) {
-    if (text.hasSpeechText()) add(TranscriptionSegmentDraft(size, start, end, text))
+internal fun MutableList<TranscriptionSegmentDraft>.appendSpeech(start: Long, end: Long, text: String, timings: String = "") {
+    if (text.hasSpeechText()) add(TranscriptionSegmentDraft(size, start, end, text, timings))
 }
 
 internal data class TranscriptionRequest(
@@ -25,14 +25,16 @@ internal data class TranscriptionRequest(
     val path: String,
     val mime: String,
     val durationMs: Long,
-    val language: SpeechLanguage = SpeechLanguage.Chinese
+    val language: SpeechLanguage = SpeechLanguage.Chinese,
+    val reduceNoise: Boolean = false
 )
 
 internal data class TranscriptionSegmentDraft(
     val sequence: Int,
     val startMs: Long,
     val endMs: Long,
-    val text: String
+    val text: String,
+    val timings: String = ""
 )
 
 // Each category maps to fixed text so a provider's exception or response cannot reach the database.

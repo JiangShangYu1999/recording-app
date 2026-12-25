@@ -10,7 +10,8 @@ import kotlinx.coroutines.sync.withLock
 internal class SpeakerTasks(
     private val db: RecordingDb, private val executions: TranscriptionExecutions,
     private val drain: Mutex, private val scope: CoroutineScope, private val files: File,
-    private val model: LocalTranscriptionModel, private val startup: suspend () -> Unit
+    private val model: LocalTranscriptionModel, private val assets: android.content.res.AssetManager,
+    private val startup: suspend () -> Unit
 ) {
     val memory = VoiceMemory(db, files, model, drain)
     val dao = db.speakers()
@@ -41,7 +42,7 @@ internal class SpeakerTasks(
                         val job = withContext(NonCancellable) { claim(id) } ?: return@withLock
                         try {
                             ensureActive()
-                            val turns = separate(model.directory, audio, id, item.durationMs)
+                            val turns = separate(model.directory, audio, id, item.durationMs, assets)
                             ensureActive()
                             if (publish(job, turns)) {
                                 try {

@@ -82,12 +82,16 @@ def prepareSpeakers = tasks.register('prepareSpeakerAssets') {
         target.mkdirs()
         def source = 'https://www.modelscope.cn/models/JiangShangYu/recording-app-models/resolve/master/'
         def assets = [
+            ['silero_vad.onnx', 643854, '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6'],
+            ['gtcrn_simple.onnx', 535638, 'e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534'],
             ['sherpa-onnx-pyannote-segmentation-3-0.tar.bz2', 6958444, '24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488'],
             ['3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx', 28281139, 'e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25'],
             ['LICENSE-campplus.txt', 11358, 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30']
         ]
         assets.each { name, size, hash ->
-            def output = new File(target, name.endsWith('.onnx') ? 'camp.onnx' : name)
+            def github = name in ['gtcrn_simple.onnx', 'silero_vad.onnx']
+            def output = github ? new File(target.parentFile, name) :
+                new File(target, name.endsWith('.onnx') ? 'camp.onnx' : name)
             def valid = { File f -> f.isFile() && f.length() == size &&
                 java.security.MessageDigest.getInstance('SHA-256').digest(f.bytes).encodeHex().toString() == hash }
             if (!valid(output)) {
@@ -98,10 +102,14 @@ def prepareSpeakers = tasks.register('prepareSpeakerAssets') {
                 } else {
                     if (gradle.startParameter.offline) throw new GradleException("Provide -PspeakerAssets for offline builds")
                     try {
-                        def url = new URL(source + name)
+                        def url = new URL((github ?
+                            'https://github.com/k2-fsa/sherpa-onnx/releases/download/' +
+                                (name == 'silero_vad.onnx' ? 'asr-models/' : 'speech-enhancement-models/') :
+                            source) + name)
                         for (int hop = 0; hop < 5; hop++) {
                             if (url.protocol != 'https' || url.userInfo != null ||
-                                !(url.host == 'modelscope.cn' || url.host.endsWith('.modelscope.cn'))) throw new IOException()
+                                !(github ? url.host in ['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'] :
+                                    url.host == 'modelscope.cn' || url.host.endsWith('.modelscope.cn'))) throw new IOException()
                             def conn = url.openConnection()
                             conn.instanceFollowRedirects = false
                             conn.connectTimeout = 15000
@@ -117,7 +125,7 @@ def prepareSpeakers = tasks.register('prepareSpeakerAssets') {
                         }
                     } catch (Exception ignored) { throw new GradleException("Failed to download " + name) }
                 }
-                if (!valid(temp)) throw new GradleException("Invalid speaker asset: " + name)
+                if (!valid(temp)) throw new GradleException("Invalid model asset: " + name)
                 java.nio.file.Files.move(temp.toPath(), output.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
             }
         }
@@ -125,3 +133,22 @@ def prepareSpeakers = tasks.register('prepareSpeakerAssets') {
 }
 android.sourceSets.main.assets.srcDir(files(speakerAssetsDir).builtBy(prepareSpeakers))
 tasks.named('preBuild') { dependsOn(prepareSpeakers) }
+
+def demoDir = layout.buildDirectory.dir('generated/demo')
+def prepareDemo = tasks.register('prepareDemo') {
+    outputs.dir(demoDir)
+    outputs.upToDateWhen { false }
+    doLast {
+        def wav = demoDir.get().file('nature.wav').asFile
+        def valid = { wav.isFile() && wav.length() == 938284 &&
+            java.security.MessageDigest.getInstance('SHA-256').digest(wav.bytes).encodeHex().toString() ==
+                'f74a02e9ef9a210faf5bdc0d8cbbc5781767aa6a9ef2ec07ac3da05eacbe701c' }
+        if (!valid()) {
+            if (gradle.startParameter.offline && !new File(System.getenv('TEMP'), 'recordingdemo/dev.tar.gz').exists()) throw new GradleException('Run app/prepareDemo.ps1 before offline build')
+            project.exec { commandLine 'pwsh', '-NoProfile', '-File', file('prepareDemo.ps1').absolutePath }
+            if (!valid()) throw new GradleException('Invalid FLEURS demo audio')
+        }
+    }
+}
+android.sourceSets.main.assets.srcDir(files(demoDir).builtBy(prepareDemo))
+tasks.named('preBuild') { dependsOn(prepareDemo) }

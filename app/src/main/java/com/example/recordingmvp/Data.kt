@@ -18,6 +18,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 @Entity
 data class RecordingEntity(
@@ -66,7 +67,7 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
 @Database(
     entities = [RecordingEntity::class, AiJobEntity::class, TranscriptSegmentEntity::class,
         SpeakerName::class, SpeakerTurn::class, Person::class, PersonVoiceprint::class, SpeakerPersonMatch::class],
-    version = 5,
+    version = 7,
     exportSchema = true
 )
 abstract class RecordingDb : RoomDatabase() {
@@ -125,7 +126,7 @@ fun File.lowSpace() = android.os.StatFs(absolutePath).availableBytes < 8L * 1024
 
 class RecorderApp : Application(), RecordingServiceBridge {
     private val db by lazy { Room.databaseBuilder(this, RecordingDb::class.java, "recordings.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build() }
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build() }
     val dao by lazy { db.recordings() }
     val library by lazy { db.library() }
     private val transcriptionExecutions = TranscriptionExecutions()
@@ -134,11 +135,11 @@ class RecorderApp : Application(), RecordingServiceBridge {
     internal val localModel by lazy { LocalTranscriptionModel(filesDir, transcriptionScope) }
     internal val speakerModel by lazy { LocalTranscriptionModel(filesDir, transcriptionScope, speakers = true) { assets.open(it) } }
     internal val speakers by lazy {
-        SpeakerTasks(db, transcriptionExecutions, transcriptionDrain, transcriptionScope, filesDir, speakerModel) {
+        SpeakerTasks(db, transcriptionExecutions, transcriptionDrain, transcriptionScope, filesDir, speakerModel, assets) {
             transcriptionStartup.await()
         }
     }
-    private val manualTranscription by lazy { transcriptionCoordinator(LocalSpeechTranscriber(localModel.directory)) }
+    private val manualTranscription by lazy { transcriptionCoordinator(LocalSpeechTranscriber(localModel.directory, assets)) }
     private val submission = MutableStateFlow<Map<Long, Boolean>>(emptyMap())
     private val transcriptionStartup = transcriptionScope.async(start = CoroutineStart.LAZY) {
             val startup = TranscriptionRepository.Startup(db)
@@ -148,7 +149,7 @@ class RecorderApp : Application(), RecordingServiceBridge {
         }
     val playbackPositions = PlaybackPositions()
     private val lifecycle by lazy {
-        RecordingLifecycle(filesDir, dao, library, playbackPositions::remove, transcriptionExecutions)
+        RecordingLifecycle(filesDir, dao, library, playbackPositions::remove, transcriptionExecutions, ::processSaved)
     }
     override val session get() = lifecycle.session
 
@@ -183,7 +184,44 @@ class RecorderApp : Application(), RecordingServiceBridge {
         get() = SpeechLanguage.fromCode(speechPreferences.getString("language", null))
         set(value) { speechPreferences.edit().putString("language", value.code).apply() }
 
-    internal fun generateTranscript(recordingId: Long, expectedJobId: Long?) {
+    internal var autoTranscript: Boolean
+        get() = speechPreferences.getBoolean("autoTranscript", true)
+        set(value) { speechPreferences.edit().putBoolean("autoTranscript", value).apply() }
+
+    private fun processSaved(id: Long) {
+        if (!autoTranscript) return
+        transcriptionScope.launch {
+            if (localModel.state.first { it != ModelState.Checking } == ModelState.Ready) {
+                generateTranscript(id, null)
+            }
+        }
+    }
+
+    internal suspend fun fillWordTimes(item: RecordingEntity): Int = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val repo = transcriptionRepository()
+        transcriptionExecutions.track(item.id) {
+            transcriptionDrain.withLock {
+                val file = File(item.path)
+                if (item.fileName != "${item.id}.m4a" || file.name != item.fileName ||
+                    !isRecordingFile(filesDir, file)) return@withLock 0
+                val old = repo.watchSuccessfulSegments(item.id).first().filter { it.timings.isEmpty() }
+                if (old.isEmpty()) return@withLock 0
+                val result = LocalSpeechTranscriber(localModel.directory, assets).transcribe(
+                    TranscriptionRequest(old.first().jobId, item.id, item.fileName, item.path, item.mime,
+                        item.durationMs, speechLanguage, DEFAULT_TRANSCRIPT_DENOISE))
+                if (result !is TranscriptionOutcome.Success) return@withLock 0
+                val byStart = result.segments.associateBy { it.startMs }
+                old.sumOf { line ->
+                    val fresh = byStart[line.startMs]
+                    if (fresh == null || fresh.text != line.text || fresh.endMs != line.endMs ||
+                        fresh.timings.isEmpty()) 0
+                    else db.transcription().fillTimes(line.id, line.jobId, line.text, fresh.timings)
+                }
+            }
+        }
+    }
+
+    internal fun generateTranscript(recordingId: Long, expectedJobId: Long?, reduceNoise: Boolean = DEFAULT_TRANSCRIPT_DENOISE) {
         if (localModel.state.value != ModelState.Ready) return
         do {
             val current = submission.value
@@ -193,8 +231,14 @@ class RecorderApp : Application(), RecordingServiceBridge {
         transcriptionScope.launch {
             var failed = false
             try {
-                if (manualTranscription.runRequestedJob(recordingId, expectedJobId, language) &&
-                    speakerModel.state.value == ModelState.Ready) speakers.start(recordingId)
+                if (manualTranscription.runRequestedJob(recordingId, expectedJobId, language, reduceNoise)) {
+                    if (speakerModel.state.first { it != ModelState.Checking } == ModelState.Missing) {
+                        speakerModel.download() // Installs the bundled models locally.
+                    }
+                    if (speakerModel.state.first { it != ModelState.Installing } == ModelState.Ready) {
+                        speakers.start(recordingId)
+                    }
+                }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {

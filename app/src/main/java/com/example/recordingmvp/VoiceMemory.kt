@@ -5,6 +5,7 @@ import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import java.io.File
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -47,23 +48,30 @@ internal class VoiceMemory(
         val engine = SpeakerEmbeddingExtractor(config = SpeakerEmbeddingExtractorConfig(
             model = File(model.directory, "camp.onnx").path, numThreads = 2))
         try {
-            return buffers.mapNotNull { (turn, pcm) ->
+            return bestSamples(buffers).mapNotNull { turn ->
                 currentCoroutineContext().ensureActive()
-                val audible = pcm.indices.step(320).count { start ->
-                    (start until minOf(start + 320, pcm.size)).any { kotlin.math.abs(pcm[it]) > .01f }
-                }
-                if (audible < 60 || audible * 640 < pcm.size) null
-                else embedding(engine, pcm)?.let { VoiceSample(turn, it) }
+                embedding(engine, buffers.getValue(turn))?.let { VoiceSample(turn, it) }
             }
         } finally { engine.release() }
     }
 
-    // Invoked only after publishing new turns, while the engine mutex is already held.
+    suspend fun retryUnknown(id: Long): String = withContext(Dispatchers.IO) {
+        drain.withLock {
+            if (people.hasEdits(id)) return@withLock "该录音已有人工修改，已保留原归属。"
+            if (model.state.value != ModelState.Ready) return@withLock "请先安装说话人模型。"
+            val before = people.matches(id).first().size
+            recognize(id, people.snapshot(id))
+            val count = people.matches(id).first().size - before
+            if (count > 0) "新增 $count 个匹配或候选，点姓名核对。" else "没有新增匹配。请补充其他录音中的清晰声纹。"
+        }
+    }
+
+    // Called while the engine mutex is already held.
     suspend fun recognize(id: Long, turns: List<SpeakerTurn>) {
         if (people.hasEdits(id)) return
         val refs = people.references(id, VOICE_VERSION)
         if (refs.isEmpty()) return
-        val queries = extract(id, (1..3).flatMap { windows(turns, it) }).groupBy { it.turn.speaker }
+        val queries = extract(id, (1..3).flatMap { windows(turns, it, limit = 8) }).groupBy { it.turn.speaker }
         val predictions = queries.mapNotNull { (speaker, query) -> predict(query, refs)?.let { speaker to it } }
         db.withTransaction {
             if (db.transcription().recording(id) == null || people.hasEdits(id)) return@withTransaction
@@ -107,7 +115,7 @@ internal class VoiceMemory(
             drain.withLock {
                 val id = link.recordingId
                 val turns = people.snapshot(id)
-                val selection = if (correction == null) windows(turns, link.speaker)
+                val selection = if (correction == null) windows(turns, link.speaker, people.templates(link.personId), limit = 8)
                     else correctionWindows(turns, correction)
                 val samples = extract(id, selection)
                 db.withTransaction {
@@ -128,4 +136,3 @@ internal class VoiceMemory(
         false
     }
 }
-

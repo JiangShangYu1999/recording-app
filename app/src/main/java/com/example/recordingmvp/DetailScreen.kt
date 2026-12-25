@@ -1,31 +1,26 @@
 package com.example.recordingmvp
 
 import androidx.compose.foundation.*
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
-import kotlin.random.Random
+import androidx.compose.runtime.saveable.rememberSaveable
 
 data class Detail(val record: RecordingEntity? = null, val failed: Boolean = false) {
     val missing get() = record == null && !failed
@@ -43,7 +38,9 @@ internal fun DetailScreen(id: Long, dao: LibraryDao, store: RecorderApp,
                  assistant: () -> Unit, openModelSettings: (String) -> Unit, fromSearch: Boolean,
                  searchTarget: SearchTarget?, back: () -> Unit) {
     var attempt by remember { mutableIntStateOf(0) }
-    val flow = remember(id, attempt) { dao.observeDetail(id) }
+    val flow = remember(id, attempt) {
+        if (id == demoRecording.id) flowOf(Detail(demoRecording)) else dao.observeDetail(id)
+    }
     val detail by flow.collectAsStateWithLifecycle(null)
     val result = detail ?: return
     if (result.missing) {
@@ -70,150 +67,84 @@ internal fun DetailScreen(id: Long, dao: LibraryDao, store: RecorderApp,
     LaunchedEffect(player, state.playing) {
         while (player.state.playing) {
             player.refresh()
-            delay(200)
+            delay(80)
         }
     }
-    Column(Modifier.fillMaxSize()) {
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp)) {
-            val headerLimit = maxHeight * .55f
-            Column {
-                Column(Modifier.heightIn(max = headerLimit).verticalScroll(rememberScrollState())) {
-                    DetailHeader(item, fromSearch, back, more, blocked, state, player) { attempt++ }
+    var searching by rememberSaveable(id) { mutableStateOf(false) }
+    var query by rememberSaveable(id) { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().background(Color.White)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(back) {
+                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, if (fromSearch) "返回搜索结果" else "返回",
+                    Modifier.size(30.dp))
+            }
+            Spacer(Modifier.weight(1f))
+            IconButton({ searching = !searching; query = "" }) { Icon(Icons.Outlined.Search, "搜索文字稿") }
+            if (item !== demoRecording) {
+                IconButton({ more(item) }) { Icon(Icons.Outlined.MoreVert, "更多操作") }
+                TextButton(assistant) { Text("AI 助手") }
+            }
+        }
+        if (searching) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+            singleLine = true, placeholder = { Text("搜索本条文字稿") })
+        Transcript(item, store, state, !blocked, Modifier.weight(1f).padding(horizontal = 20.dp),
+            query, openModelSettings, searchTarget) { startMs ->
+            if (!blocked && player.state.ready && startMs in 0 until player.state.duration) {
+                player.seek(startMs)
+                if (!player.state.playing) player.toggle()
+            }
+        }
+        when {
+            blocked -> Text("录音结束后可播放", Modifier.padding(12.dp))
+            state.error != null -> TextButton({ attempt++ }) { Text("${state.error} · 重试") }
+            !state.ready -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            else -> Controls(item.title, state, player)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Controls(title: String, state: Playback, player: LocalPlayback) {
+    var preview by remember { mutableStateOf<Float?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        Slider(value = preview ?: state.position.toFloat(), onValueChange = { preview = it },
+            valueRange = 0f..state.duration.toFloat(), onValueChangeFinished = {
+                preview?.let { player.seek(it.toLong()) }
+                preview = null
+            }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "播放进度" },
+            thumb = { Box(Modifier.size(12.dp).background(ink, CircleShape)) },
+            track = {
+                Box(Modifier.fillMaxWidth().height(3.dp).background(line)) {
+                    val fraction = (preview ?: state.position.toFloat()) / state.duration
+                    Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).fillMaxHeight().background(ink))
                 }
-                Transcript(
-                    id, store, state, !blocked, Modifier.weight(1f), assistant, openModelSettings, searchTarget
-                ) { startMs ->
-                    if (!blocked && player.state.ready && startMs in 0 until player.state.duration) {
-                        player.seek(startMs)
-                        if (!player.state.playing) player.toggle()
+            })
+        Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween) {
+            Box {
+                TextButton({ menu = true }, contentPadding = PaddingValues(2.dp)) { Text("${player.speed}×") }
+                DropdownMenu(menu, { menu = false }) {
+                    for (speed in listOf(.75f, 1f, 1.25f, 1.5f, 2f)) {
+                        DropdownMenuItem(text = { Text("$speed×") }, onClick = { player.changeSpeed(speed); menu = false })
                     }
                 }
             }
-        }
-        HorizontalDivider(color = line)
-        val preparing = !blocked && !state.ready && state.error == null
-        val controls = if (state.ready) state else state.copy(duration = item.durationMs)
-        Controls(item.title, controls, !blocked && state.ready, preparing, player)
-    }
-}
-
-@Composable
-private fun DetailHeader(item: RecordingEntity, fromSearch: Boolean, back: () -> Unit,
-                         more: (RecordingEntity) -> Unit, blocked: Boolean, state: Playback,
-                         player: LocalPlayback, retry: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
-        IconButton(back) {
-            Box(Modifier.size(40.dp).panel(14), contentAlignment = Alignment.Center) {
-                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, if (fromSearch) "返回搜索结果" else "返回")
-            }
-        }
-        Column(Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 4.dp)) {
-            Text(item.title, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-            Text(date(item.createdAt, "yyyy年M月d日 HH:mm"), fontSize = 12.sp, color = muted)
-            Text("时长 " + durationText(if (state.ready) state.duration else item.durationMs),
-                fontSize = 12.sp, color = muted)
-        }
-        IconButton({ more(item) }) {
-            Box(Modifier.size(40.dp).panel(14), contentAlignment = Alignment.Center) {
-                Icon(Icons.Outlined.MoreVert, "更多操作")
-            }
-        }
-    }
-    Spacer(Modifier.height(6.dp))
-    when {
-        blocked -> Text("录音结束后可播放", Modifier.fillMaxWidth().panel().padding(20.dp))
-        state.error != null -> Column(Modifier.fillMaxWidth().panel().padding(16.dp)) {
-            Text(state.error, color = red)
-            TextButton(retry) { Text("重试") }
-        }
-        state.ready -> ProgressWave(item.id, state, player::seek)
-        else -> Box(Modifier.fillMaxWidth().height(80.dp).panel(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator()
-        }
-    }
-}
-
-@Composable
-private fun ProgressWave(id: Long, state: Playback, seek: (Long) -> Unit) {
-    val heights = remember(id) { val random = Random(id); List(32) { random.nextFloat() * .65f + .22f } }
-    var preview by remember { mutableStateOf<Long?>(null) }
-    val position = preview ?: state.position
-    val fraction = position.toFloat() / state.duration
-    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 12.dp, vertical = 6.dp)) {
-        Canvas(Modifier.fillMaxWidth().height(48.dp).semantics {
-            contentDescription = "播放进度，当前 ${clock(position)}，总时长 ${clock(state.duration)}"
-            progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
-            setProgress { seek((it * state.duration).toLong()); true }
-        }.pointerInput(id, state.duration) {
-            awaitEachGesture {
-                val down = awaitFirstDown()
-                down.consume()
-                val inset = 6.dp.toPx()
-                fun target(x: Float) = state.seek(((x - inset) / (size.width - 2 * inset) * state.duration).toLong()).position
-                preview = target(down.position.x)
-                try {
-                    while (true) {
-                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                        if (change.isConsumed) break
-                        preview = target(change.position.x)
-                        change.consume()
-                        if (!change.pressed) {
-                            seek(requireNotNull(preview))
-                            break
-                        }
-                    }
-                } finally { preview = null }
-            }
-        }) {
-            val padding = 6.dp.toPx()
-            val width = size.width - 2 * padding
-            val thumb = padding + width * fraction
-            heights.forEachIndexed { index, height ->
-                val x = padding + width * index / heights.lastIndex
-                val half = center.y * height
-                drawLine(if (x <= thumb) ink else line, Offset(x, center.y - half),
-                    Offset(x, center.y + half), 3.dp.toPx(), StrokeCap.Round)
-            }
-            drawCircle(ink, padding, Offset(thumb, center.y))
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(clock(position), fontFamily = FontFamily.Monospace, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-            Text(clock(state.duration), fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = muted)
-        }
-        if (preview != null) Text("松开跳到 " + clock(position), Modifier.align(Alignment.CenterHorizontally), fontSize = 12.sp)
-    }
-}
-
-@Composable
-private fun Controls(title: String, state: Playback, enabled: Boolean, preparing: Boolean, player: LocalPlayback) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
-        if (preparing) {
-            Text("正在准备音频…", Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp)
-                .semantics { liveRegion = LiveRegionMode.Polite }, fontSize = 13.sp, color = muted)
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically) {
-            StepButton("快退", state.step, enabled) { player.seek(state.position - state.step) }
-            IconButton(player::toggle, Modifier.size(58.dp).background(if (enabled) ink else muted, CircleShape),
-                enabled = enabled) {
+            TextButton({ player.seek(state.position - 5000) }, contentPadding = PaddingValues(2.dp),
+                modifier = Modifier.semantics { contentDescription = "快退5秒" }) { Text("↶ 5", fontSize = 19.sp) }
+            IconButton(player::toggle, Modifier.size(54.dp)) {
                 if (state.playing) Row(Modifier.semantics { contentDescription = "暂停播放" },
                     horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    repeat(2) { Spacer(Modifier.size(5.dp, 20.dp).background(Color.White)) }
-                } else Icon(Icons.Outlined.PlayArrow, "播放$title", Modifier.size(32.dp), tint = Color.White)
+                    repeat(2) { Spacer(Modifier.size(5.dp, 23.dp).background(ink)) }
+                } else Icon(Icons.Filled.PlayArrow, "播放$title", Modifier.size(40.dp))
             }
-            StepButton("快进", state.step, enabled) { player.seek(state.position + state.step) }
+            TextButton({ player.seek(state.position + 5000) }, contentPadding = PaddingValues(2.dp),
+                modifier = Modifier.semantics { contentDescription = "快进5秒" }) { Text("5 ↷", fontSize = 19.sp) }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(clock(preview?.toLong() ?: state.position), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text(clock(state.duration), fontSize = 12.sp, color = muted, fontFamily = FontFamily.Monospace)
+            }
         }
-    }
-}
-
-@Composable
-private fun StepButton(label: String, step: Long, enabled: Boolean, click: () -> Unit) {
-    val seconds = "${step / 1000}秒"
-    Column(Modifier.width(68.dp).heightIn(min = 56.dp).panel(20)
-        .clickable(enabled = enabled, role = Role.Button, onClick = click)
-        .semantics { contentDescription = "$label $seconds" },
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        Text(seconds, fontWeight = FontWeight.Bold, fontSize = 15.sp, lineHeight = 21.sp)
-        Text(label, color = muted, fontSize = 12.sp, lineHeight = 18.sp)
     }
 }

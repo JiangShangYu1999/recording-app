@@ -57,6 +57,19 @@ class LocalPlayback(private val context: Context, private val position: Playback
     var state by mutableStateOf(Playback())
         private set
     private var player: MediaPlayer? = null
+    var speed by mutableFloatStateOf(1f)
+        private set
+
+    fun changeSpeed(value: Float) {
+        if (state.playing) {
+            val media = player ?: return
+            try { media.playbackParams = media.playbackParams.setSpeed(value) }
+            catch (_: IllegalArgumentException) { return }
+            catch (_: IllegalStateException) { return }
+        }
+        speed = value
+    }
+
     private var seeking = false
     private var output: Int? = null
     private var listening = false
@@ -77,8 +90,8 @@ class LocalPlayback(private val context: Context, private val position: Playback
         state = Playback()
         guard {
             val file = File(item.path)
-            if (file.name != item.fileName || item.fileName != "${item.id}.m4a" ||
-                !isRecordingFile(context.filesDir, file)) {
+            if (item !== demoRecording && (file.name != item.fileName || item.fileName != "${item.id}.m4a" ||
+                !isRecordingFile(context.filesDir, file))) {
                 state = preparedPlayback(0, exists = false)
                 position.save(state)
                 return@guard
@@ -121,7 +134,9 @@ class LocalPlayback(private val context: Context, private val position: Playback
             ContextCompat.registerReceiver(context, noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
                 ContextCompat.RECEIVER_NOT_EXPORTED)
             listening = true
-            media.setDataSource(file.path)
+            if (item === demoRecording) context.assets.openFd("nature.wav").use {
+                media.setDataSource(it.fileDescriptor, it.startOffset, it.length)
+            } else media.setDataSource(file.path)
             media.prepareAsync()
         }
     }
@@ -140,6 +155,7 @@ class LocalPlayback(private val context: Context, private val position: Playback
             output = null
             media.start()
             state = state.copy(playing = true)
+            if (speed != 1f) changeSpeed(speed)
         }
     }
 

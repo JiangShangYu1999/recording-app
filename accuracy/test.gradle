@@ -1,0 +1,8 @@
+allprojects {
+    afterEvaluate { proj ->
+        if (proj.name == "app") {
+            proj.android.sourceSets.androidTest.java.srcDir(proj.file("../accuracy/src"))
+            proj.android.sourceSets.androidTest.assets.srcDir(proj.file("build/meetingTest"))
+        }
+    }
+}

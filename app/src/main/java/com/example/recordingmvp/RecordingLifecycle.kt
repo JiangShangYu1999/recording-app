@@ -21,7 +21,8 @@ internal class RecordingLifecycle(
     private val dao: Recordings,
     private val library: LibraryDao,
     private val clearPlaybackPosition: (RecordingEntity) -> Unit,
-    private val transcriptionExecutions: TranscriptionExecutions
+    private val transcriptionExecutions: TranscriptionExecutions,
+    private val onSaved: (Long) -> Unit = {}
 ) {
     val session = MutableStateFlow(Session(Stage.Starting))
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -129,6 +130,7 @@ internal class RecordingLifecycle(
         saving = true
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
+                var created: Long? = null
                 finalizeSession(writes, session, file, recovering, { generation == scanGeneration }) {
                     val item = withContext(Dispatchers.IO) {
                         require(isRecordingFile(filesDir, file))
@@ -143,10 +145,11 @@ internal class RecordingLifecycle(
                         val finished = System.currentTimeMillis()
                         require(isRecordingFile(filesDir, file))
                         dao.saveOnce(RecordingEntity(start, defaultTitle(start, finished), file.name, file.path,
-                            "audio/mp4", ms, file.length(), start, finished, "Saved", "系统默认设备", titleIsCustom = false))
+                            "audio/mp4", ms, file.length(), start, finished, "Saved", "系统默认设备", titleIsCustom = false)).also { created = it.id }
                     }
                     Session(Stage.Saved, result = item, recovering = recovering)
                 }
+                created?.takeIf { !recovering && session.value.result?.id == it }?.let(onSaved)
             } finally {
                 saving = false
                 done()

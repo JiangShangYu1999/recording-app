@@ -96,7 +96,7 @@ internal class TranscriptionRepository(private val db: RecordingDb) {
         dao.insertSegments(validatedSegments(outcome.segments).map { segment ->
             TranscriptSegmentEntity(
                 jobId = job.id, sequence = segment.sequence, startMs = segment.startMs,
-                endMs = segment.endMs, text = segment.text, createdAt = now
+                endMs = segment.endMs, text = segment.text, createdAt = now, timings = segment.timings
             )
         })
         true

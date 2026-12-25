@@ -7,7 +7,8 @@ import kotlinx.coroutines.ensureActive
 
 internal class InsufficientSpeech : IllegalStateException()
 
-internal suspend fun separate(directory: File, audio: File, id: Long, durationMs: Long): List<SpeakerTurn> {
+internal suspend fun separate(directory: File, audio: File, id: Long, durationMs: Long,
+                              assets: android.content.res.AssetManager): List<SpeakerTurn> {
     check(hasSpeakerFiles(directory))
     // The native API consumes one full waveform. Leave room for JNI and the playback UI.
     val runtime = Runtime.getRuntime()
@@ -21,6 +22,17 @@ internal suspend fun separate(directory: File, audio: File, id: Long, durationMs
         audible = true
     }
     if (!audible) throw InsufficientSpeech()
+    val clusters = clusterSpeakers(directory, waveform, .45f)
+    val initial = if (clusters.isEmpty()) emptyList() else clusters.adaptiveTurns(id, durationMs) {
+        clusterSpeakers(directory, waveform, .65f)
+    }
+    return recoverSpeech(assets, directory, waveform, id, durationMs, initial)
+        .ifEmpty { throw InsufficientSpeech() }
+}
+
+internal data class ClusterTurn(val start: Long, val end: Long, val label: Int, val confidence: Float)
+
+internal suspend fun clusterSpeakers(directory: File, waveform: FloatArray, threshold: Float): List<ClusterTurn> {
     val context = currentCoroutineContext()
     context.ensureActive()
     val engine = OfflineSpeakerDiarization(config = OfflineSpeakerDiarizationConfig(
@@ -28,25 +40,49 @@ internal suspend fun separate(directory: File, audio: File, id: Long, durationMs
             pyannote = OfflineSpeakerSegmentationPyannoteModelConfig(
                 model = File(directory, "model.int8.onnx").path), numThreads = 2),
         embedding = SpeakerEmbeddingExtractorConfig(model = File(directory, "camp.onnx").path, numThreads = 2),
-        clustering = FastClusteringConfig(numClusters = -1, threshold = .45f, computeConfidence = true)
+        clustering = FastClusteringConfig(numClusters = -1, threshold = threshold, computeConfidence = true)
     ))
     try {
         check(engine.sampleRate() == 16000)
         val results = engine.process(waveform)
         context.ensureActive()
-        val ids = mutableMapOf<Int, Int>()
-        val singleCluster = results.isNotEmpty() && results.all { it.speaker == results.first().speaker }
-        return results.sortedBy { it.start }.mapNotNull { segment ->
-            val start = (segment.start * 1000).toLong().coerceAtLeast(0)
-            val end = (segment.end * 1000).toLong().coerceAtMost(durationMs)
-            if (end <= start) return@mapNotNull null
-            // A single cluster has no comparison score (-2), not a negative match.
-            val single = segment.confidence == -2f && singleCluster
-            val who = if (segment.speaker >= 0 && (single || segment.confidence >= .25f) && end - start >= 250)
-                ids.getOrPut(segment.speaker) { ids.size + 1 } else 0
-            SpeakerTurn(id, start, end, if (who <= 3) who else 0)
-        }.also { if (it.isEmpty()) throw InsufficientSpeech() }
+        return results.sortedBy { it.start }.map {
+            ClusterTurn((it.start * 1000).toLong(), (it.end * 1000).toLong(), it.speaker, it.confidence)
+        }
     } finally {
         engine.release()
     }
+}
+
+// Re-cluster once only if the first pass exceeds the three supported labels.
+// Require at least two speakers and a larger total attributed duration.
+internal suspend fun List<ClusterTurn>.adaptiveTurns(
+    id: Long, durationMs: Long, retry: suspend () -> List<ClusterTurn>
+): List<SpeakerTurn> {
+    val initial = toTurns(id, durationMs)
+    if (asSequence().filter { it.end - it.start >= 250 && it.label >= 0 }.map { it.label }.distinct().take(4).count() <= 3)
+        return initial
+    val merged = try {
+        retry().toTurns(id, durationMs)
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        return initial
+    }
+    fun List<SpeakerTurn>.attributed() = filter { it.speaker != 0 }.sumOf { it.endMs - it.startMs }
+    if (merged.filter { it.speaker != 0 }.map { it.speaker }.distinct().size < 2) return initial
+    return if (merged.attributed() > initial.attributed()) merged else initial
+}
+
+internal fun List<ClusterTurn>.toTurns(id: Long, durationMs: Long): List<SpeakerTurn> {
+    val ids = mutableMapOf<Int, Int>()
+    val single = all { it.label == first().label }
+    return mapNotNull {
+        val start = it.start.coerceAtLeast(0)
+        val end = it.end.coerceAtMost(durationMs)
+        if (end <= start) return@mapNotNull null
+        val who = if (it.label >= 0 && (single && it.confidence == -2f || it.confidence >= .25f) && end-start >= 250)
+            ids.getOrPut(it.label) { ids.size + 1 } else 0
+        SpeakerTurn(id, start, end, if (who <= 3) who else 0)
+    }.also { if (it.isEmpty()) throw InsufficientSpeech() }
 }
